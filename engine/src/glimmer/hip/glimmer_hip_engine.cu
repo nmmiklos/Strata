@@ -746,8 +746,14 @@ struct GlimmerEngine::Impl {
     int prof_op_cat = -1;
     int prof_op_t_filter = 16;
     bool prof_ops_active = false;
+    int prof_op_passes = 0;     // forward passes seen at the profiled width
+    // GLIMMER_PROFILE_OPS_T=<n> with --profile-ops: also break down the prefill passes that are n tokens wide.
+    const int prof_pp_t = (std::getenv("GLIMMER_PROFILE_OPS_T") != nullptr)
+                              ? std::max(0, std::atoi(std::getenv("GLIMMER_PROFILE_OPS_T"))) : 0;
     CudaEventGuard ev_op0;
     CudaEventGuard ev_op1;
+    CudaEventGuard ev_op2;      // tile unpack inside a prefill projection
+    CudaEventGuard ev_op3;
 
     // Compact modulo ring capacities (no power-of-2 4096 rounding)
     int target_sw_win = 0;
@@ -1720,6 +1726,8 @@ struct GlimmerEngine::Impl {
         if (prof_ops && model.num_gpus == 1) {
             ev_op0.create(0);
             ev_op1.create(0);
+            ev_op2.create(0);
+            ev_op3.create(0);
         }
 
         // Enable PDL (Programmatic Dependent Launch) on Hopper / Blackwell (sm_90+).
@@ -1996,6 +2004,8 @@ struct GlimmerEngine::Impl {
         host_ffn_pool.reset();
         ev_op0.reset();
         ev_op1.reset();
+        ev_op2.reset();
+        ev_op3.reset();
         ev_tap[0].reset();
         ev_tap[1].reset();
         ev_tap_done.reset();
@@ -2032,6 +2042,40 @@ struct GlimmerEngine::Impl {
             const int64_t total = static_cast<int64_t>(T) * static_cast<int64_t>(mat.n_out);
             const unsigned blocks = static_cast<unsigned>((total + 255) / 256);
             k_scale_f32<<<blocks, 256, 0, w.stream>>>(y_f32, total, mat.nvfp4_scale);
+        }
+    }
+
+    void start_op_stats(int t) {
+        for (auto& s : op_stats) s = {};
+        for (auto& s : qtype_stats) s = {};
+        prof_op_t_filter = t;
+        prof_op_passes = 0;
+        prof_ops_active = true;
+    }
+
+    void print_op_stats(const char* tag, double r) const {
+        static const char* kCatNames[8] = {"qkvg", "attn", "wo", "ffn_gu", "ffn_dn", "lm_head", "misc", "draft"};
+        double sum_ms = 0.0;
+        std::fprintf(stderr, "%s T=%d rounds=%.0f lm_head_qt=%d\n", tag, prof_op_t_filter, r, model.output_weight.qtype);
+        for (int i = 0; i < 7; ++i) {
+            const auto& s = op_stats[i];
+            if (s.calls == 0) continue;
+            const double ms_r = s.ms / r;
+            const double gb_r = s.bytes / (r * 1e9);
+            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
+            if (i < 6) sum_ms += ms_r;      // "misc" is the tile unpack, already inside the other categories
+            std::fprintf(stderr, "%s   cat=%-8s calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
+                         tag, kCatNames[i], s.calls / r, ms_r, gb_r * 1000.0, gbps);
+        }
+        std::fprintf(stderr, "%s   total_accounted=%.3f ms/r\n", tag, sum_ms);
+        for (int qt = 0; qt < 64; ++qt) {
+            const auto& s = qtype_stats[qt];
+            if (s.calls == 0) continue;
+            const double ms_r = s.ms / r;
+            const double gb_r = s.bytes / (r * 1e9);
+            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
+            std::fprintf(stderr, "%s   qt=%-2d calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
+                         tag, qt, s.calls / r, ms_r, gb_r * 1000.0, gbps);
         }
     }
 
@@ -2166,8 +2210,19 @@ struct GlimmerEngine::Impl {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
                     w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                const bool time_unpack = prof_ops_active && ev_op2 && w.dev == 0 && T == prof_op_t_filter;
+                if (time_unpack) cudaEventRecord(ev_op2.get(), w.stream);
                 if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                     throw std::runtime_error("glimmer_dequant_tile_bf16 failed for qtype=" + std::to_string(qt));
+                }
+                if (time_unpack) {   // part of the enclosing category, reported on its own line as "misc"
+                    cudaEventRecord(ev_op3.get(), w.stream);
+                    cudaEventSynchronize(ev_op3.get());
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_op2.get(), ev_op3.get());
+                    op_stats[6].ms += ms;
+                    op_stats[6].calls += 1;
+                    op_stats[6].bytes += static_cast<double>(tile_n) * K * sizeof(__nv_bfloat16);
                 }
                 if (!hip_wmma::gemm_bf16(x_bf16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, true)) {
                     throw CudaError("hip_wmma::gemm_bf16 tiled prefill failed qtype=" + std::to_string(qt));
@@ -2773,6 +2828,7 @@ struct GlimmerEngine::Impl {
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const bool compute_logits = (logit_mode != LogitMode::None);
+        if (prof_ops_active && T == prof_op_t_filter) ++prof_op_passes;
 
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         if (will_use_q8_1_proj(ws[0], model.layers[0].wq, T, false)) {
@@ -4989,6 +5045,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
         : 0;
 
+    const bool prof_pp_ops = impl_->prof_ops && impl_->prof_pp_t > 0 && impl_->model.num_gpus == 1;
+    if (prof_pp_ops) impl_->start_op_stats(impl_->prof_pp_t);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
@@ -5051,6 +5109,10 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
         }
 #endif
+    }
+    if (prof_pp_ops) {
+        impl_->prof_ops_active = false;
+        if (impl_->prof_op_passes > 0) impl_->print_op_stats("[PROF_OPS_PP]", impl_->prof_op_passes);
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
 
@@ -5121,10 +5183,7 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     const double t_dec_start = now_sec();
     if (impl_->prof_ops && impl_->model.num_gpus == 1) {
-        for (auto& s : impl_->op_stats) s = {};
-        for (auto& s : impl_->qtype_stats) s = {};
-        impl_->prof_op_t_filter = use_dflash ? std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size) : 1;
-        impl_->prof_ops_active = true;
+        impl_->start_op_stats(use_dflash ? std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size) : 1);
     }
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
 
@@ -5424,31 +5483,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                       : 0.0;
 
     if (did_prof_ops && stats.rounds > 1) {
-        const double r = static_cast<double>(stats.rounds - 1);
-        static const char* kCatNames[8] = {"qkvg", "attn", "wo", "ffn_gu", "ffn_dn", "lm_head", "misc", "draft"};
-        double sum_ms = 0.0;
-        std::fprintf(stderr, "[PROF_OPS] T=%d rounds=%.0f lm_head_qt=%d\n",
-                     impl_->prof_op_t_filter, r, impl_->model.output_weight.qtype);
-        for (int i = 0; i < 6; ++i) {
-            const auto& s = impl_->op_stats[i];
-            if (s.calls == 0) continue;
-            const double ms_r = s.ms / r;
-            const double gb_r = s.bytes / (r * 1e9);
-            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
-            sum_ms += ms_r;
-            std::fprintf(stderr, "[PROF_OPS]   cat=%-8s calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
-                         kCatNames[i], s.calls / r, ms_r, gb_r * 1000.0, gbps);
-        }
-        std::fprintf(stderr, "[PROF_OPS]   total_accounted=%.3f ms/r\n", sum_ms);
-        for (int qt = 0; qt < 64; ++qt) {
-            const auto& s = impl_->qtype_stats[qt];
-            if (s.calls == 0) continue;
-            const double ms_r = s.ms / r;
-            const double gb_r = s.bytes / (r * 1e9);
-            const double gbps = (ms_r > 0.0) ? (gb_r / (ms_r * 1e-3)) : 0.0;
-            std::fprintf(stderr, "[PROF_OPS]   qt=%-2d calls=%.0f ms/r=%.3f MB/r=%.1f GB/s=%.1f\n",
-                         qt, s.calls / r, ms_r, gb_r * 1000.0, gbps);
-        }
+        impl_->print_op_stats("[PROF_OPS]", static_cast<double>(stats.rounds - 1));
     }
 
     if (prof && stats.rounds > 1) {
