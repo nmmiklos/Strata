@@ -1,3 +1,51 @@
+# Personal fork — Muse-Glimmer cache optimization
+
+> [!NOTE]
+> **Fork-specific contribution showcase by [Marcell Nagy (@nmmiklos)](https://github.com/nmmiklos).** This section describes a proposed contribution developed on a separate branch, not an official Strata release. The original upstream README follows below, unchanged.
+
+<p>
+  <a href="https://github.com/Niko1221/Strata/pull/11011"><img alt="Upstream draft PR #11011" src="https://img.shields.io/badge/Upstream%20PR-%2311011-8250DF?style=flat-square&logo=github&logoColor=white"></a>
+  <img alt="142.61x warm TTFT speedup at 32K on RX 9070 XT" src="https://img.shields.io/badge/32K%20warm%20TTFT-142.61%C3%97-0a8870?style=flat-square">
+  <img alt="99.80% prefix reuse at 32K" src="https://img.shields.io/badge/32K%20prefix%20reuse-99.80%25-0a8870?style=flat-square">
+  <img alt="AMD RDNA4 hardware tested" src="https://img.shields.io/badge/Hardware%20tested-RX%209070%20XT-ED1C24?style=flat-square&logo=amd&logoColor=white">
+</p>
+
+**[Issue #10996](https://github.com/Niko1221/Strata/issues/10996) · [Upstream pull request #11011](https://github.com/Niko1221/Strata/pull/11011) · [Proposed implementation branch](https://github.com/nmmiklos/Strata/tree/fix/glimmer-multimodal-prefix-cache)**
+
+## The problem
+
+During real-world local coding-agent use, adding a single image to a Muse-Glimmer 1.5 conversation caused Strata 0.1.90 to stop reusing the historical prefix. Subsequent requests retained the same image but repeatedly prefetched the entire conversation, including prompts exceeding 90K tokens. The observed time to first token (TTFT) increased from a few seconds to roughly two minutes.
+
+The proposed change enables valid multimodal prefix reuse for unchanged historical images while conservatively invalidating affected state when the context changes.
+
+## Measured results
+
+Same-day, same-hardware ABBA comparison of baseline **0.1.90** and candidate **`a274f53`**. Hardware: Radeon RX 9070 XT 16 GiB (gfx1201), Core i7-11700K, 32 GB DDR4, CachyOS Linux; Muse-Glimmer 1.5 30B (GSQ-RCO-IQ3_XXS), DFlash-2 and CPU vision.
+
+| Expanded context | Baseline warm TTFT (A1 / A2) | Patched warm TTFT (B1 / B2) | Speedup (reported) | Reused prefix |
+| --- | ---: | ---: | ---: | ---: |
+| 4K | 5.262 / 5.272 s | 0.127 / 0.127 s | 41.60× | 98.37% |
+| 16K | 16.449 / 16.497 s | 0.173 / 0.173 s | 95.42× | 99.61% |
+| 32K | 33.210 / 33.304 s | 0.233 / 0.233 s | 142.61× | 99.80% |
+
+At 32K, cold prefill was approximately 982.4 vs. 983.5 tok/s, and warm decode was 166.85 vs. 166.81 tok/s. All six ABBA prompts produced identical 32-token greedy outputs across all four benchmark arms. No GPU faults or OOM events were observed.
+
+These speedups are **warm time-to-first-token**, not overall model throughput or a claim about every GPU. The full 20-case GPU parity suite was performed on the earlier candidate `9662554`; the final candidate received independent GPU smoke parity and the ABBA validation. The upstream PR documents exact test scope, known limits, and outstanding checks.
+
+## How it was developed
+
+- **[Marcell Nagy (@nmmiklos)](https://github.com/nmmiklos)** — identified the real-world regression, supplied the RDNA4 test environment, coordinated the work, and opened the upstream issue and draft PR.
+- **Gemini 4 Neon** — AI-assisted root-cause investigation, implementation, and benchmark preparation.
+- **GPT-6.3 Astra** — independent AI-assisted review across multiple rounds, host correctness tests, and final GPU verification.
+
+Two independent review rounds rejected earlier revisions; the final review returned **PASS WITH CONDITIONS (Draft only)**. This contribution is awaiting upstream review, not presented as an accepted release. CUDA, SYCL and Metal builds and native hardware validation, larger-context ABBA runs, and the remaining exception-safety observation are documented in the draft PR.
+
+## Original Strata project
+
+Strata is the work of [Niko1221 and the upstream contributors](https://github.com/Niko1221/Strata). This personal fork exists to develop and document a proposed contribution; upstream owns the project's release and merge decisions.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
