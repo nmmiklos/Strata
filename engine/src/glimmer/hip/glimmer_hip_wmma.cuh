@@ -1678,6 +1678,16 @@ __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
 //    Vectorized 128-bit LDS loads (4x faster prefill!), ZERO rocBLAS!
 // ============================================================================
 
+// Eight 16-bit elements of row `row` starting at column `col`, or zeros when the row lies past `rows`.
+// The address is clamped to the last valid row, so every lane issues the same in-bounds load and no lane branches.
+__device__ __forceinline__ uint4 ld_row8_or_zero(
+    const uint16_t* __restrict__ X, int row, int rows, int K, int col) {
+    const int rc = min(row, rows - 1);
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(rc) * K + col));
+    const uint32_t keep = (row < rows) ? 0xffffffffu : 0u;
+    return make_uint4(v.x & keep, v.y & keep, v.z & keep, v.w & keep);
+}
+
 template <bool IsBF16>
 __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
     const uint16_t* __restrict__ A,
@@ -1725,6 +1735,13 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
             *reinterpret_cast<uint4*>(&sA[16 + r_off][c_off]) = a1;
             *reinterpret_cast<uint4*>(&sA[32 + r_off][c_off]) = a2;
             *reinterpret_cast<uint4*>(&sA[48 + r_off][c_off]) = a3;
+        } else if (k_full) {
+            // Partial edge block: rows past M are zeroed by a mask. Zeroing them element by element in a branch made the block several times slower.
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int rm = s * 16 + r_off, gm = bm + rm;
+                *reinterpret_cast<uint4*>(&sA[rm][c_off]) = ld_row8_or_zero(A, gm, M, K, k0 + c_off);
+            }
         } else {
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
@@ -1745,6 +1762,12 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
             *reinterpret_cast<uint4*>(&sB[16 + r_off][c_off]) = b1;
             *reinterpret_cast<uint4*>(&sB[32 + r_off][c_off]) = b2;
             *reinterpret_cast<uint4*>(&sB[48 + r_off][c_off]) = b3;
+        } else if (k_full) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int rn = s * 16 + r_off, gn = bn + rn;
+                *reinterpret_cast<uint4*>(&sB[rn][c_off]) = ld_row8_or_zero(B, gn, N, K, k0 + c_off);
+            }
         } else {
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
@@ -1836,9 +1859,8 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_smallm(
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
             const int rm = nt * 16 + r_off;
-            if (rm < M && k_full) {
-                *reinterpret_cast<uint4*>(&sA[rm][c_off]) =
-                    __ldg(reinterpret_cast<const uint4*>(A + static_cast<size_t>(rm) * K + k0 + c_off));
+            if (k_full) {
+                *reinterpret_cast<uint4*>(&sA[rm][c_off]) = ld_row8_or_zero(A, rm, M, K, k0 + c_off);
             } else {
                 for (int u = 0; u < 8; ++u) {
                     sA[rm][c_off + u] = (rm < M && k0 + c_off + u < K)
@@ -1850,9 +1872,8 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_smallm(
         for (int s = 0; s < 4; ++s) {
             const int rn = s * 16 + r_off;
             const int gn = bn + rn;
-            if (gn < N && k_full) {
-                *reinterpret_cast<uint4*>(&sB[rn][c_off]) =
-                    __ldg(reinterpret_cast<const uint4*>(B + static_cast<size_t>(gn) * K + k0 + c_off));
+            if (k_full) {
+                *reinterpret_cast<uint4*>(&sB[rn][c_off]) = ld_row8_or_zero(B, gn, N, K, k0 + c_off);
             } else {
                 for (int u = 0; u < 8; ++u) {
                     sB[rn][c_off + u] = (gn < N && k0 + c_off + u < K)
