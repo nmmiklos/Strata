@@ -4835,10 +4835,10 @@ bool GlimmerEngine::eval_teacher_forced(
     std::vector<TopCand> heap;
     heap.reserve(static_cast<size_t>(K) + 1u);
 
-    auto record_pos = [&](int p_idx) {
+    auto record_pos = [&](int p_idx, int row = 0) {
         GLIMMER_CUDA_CHECK(cudaSetDevice(td));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
-            impl_->h_logits.data(), tw.logits,
+            impl_->h_logits.data(), tw.logits + static_cast<size_t>(row) * static_cast<size_t>(vocab),
             static_cast<size_t>(vocab) * sizeof(float),
             cudaMemcpyDeviceToHost, tw.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
@@ -4902,13 +4902,18 @@ bool GlimmerEngine::eval_teacher_forced(
     }
     record_pos(0);
 
-    // Positions 1..tf_count-1: teacher-forced 1-token decode steps with cont_ids[0..tf_count-2].
+    // Positions 1..tf_count-1: teacher-forced decode steps with cont_ids[0..tf_count-2], one token each by default.
+    // GLIMMER_TF_STEP=2..16 runs them at verify width instead, so the kernels of drafted decoding can be checked as well.
+    int step = 1;
+    if (const char* e = std::getenv("GLIMMER_TF_STEP"); e && *e) {
+        step = std::clamp(std::atoi(e), 1, std::min<int>(Impl::kMaxDraft, impl_->max_logit_rows));
+    }
     int pos = n_prompt;
-    for (int p = 1; p < tf_count; ++p) {
-        const int32_t tok = cont_ids[static_cast<size_t>(p - 1)];
-        impl_->forward_target(&tok, 1, pos, LogitMode::LastRaw, false);
-        ++pos;
-        record_pos(p);
+    for (int p = 1; p < tf_count; p += step) {
+        const int n = std::min(step, tf_count - p);
+        impl_->forward_target(cont_ids.data() + (p - 1), n, pos, n == 1 ? LogitMode::LastRaw : LogitMode::AllRaw, false);
+        pos += n;
+        for (int i = 0; i < n; ++i) record_pos(p + i, i);
     }
 
     impl_->release_solo_paged_slot0();
