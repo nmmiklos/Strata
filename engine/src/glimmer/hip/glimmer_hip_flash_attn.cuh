@@ -409,16 +409,176 @@ __global__ void __launch_bounds__(128) k_hip_flash_prefill_gqa16_wmma(
 #endif
 }
 
+// Lane i reads lane i ^ 16.
+__device__ __forceinline__ float swap_half_f(float v) {
+#if GLIMMER_HIP_IS_GFX12
+    const uint32_t u = __builtin_bit_cast(uint32_t, v);
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+#else
+    return v;
+#endif
+}
+
+// expf(x) for x <= 0 without its range checks: the instructions LLVM emits for expf, so the same bits. Where expf returns 0 (x < -103.3) this
+// returns at most 2^-149, which vanishes in the sum (>= 1) and in the FP16 weight.
+__device__ __forceinline__ float exp_nonpos(float x) {
+#if GLIMMER_HIP_IS_GFX12
+#pragma clang fp contract(off)
+    constexpr float kHi = 0x1.715476p+0f, kLo = 0x1.4ae0bep-26f;   // log2(e) in two parts
+    const float t = x * kHi;
+    const float r = __builtin_fmaf(x, kLo, __builtin_fmaf(x, kHi, -t));
+    const float n = __builtin_roundevenf(t);
+    return __builtin_ldexpf(__builtin_amdgcn_exp2f((t - n) + r), static_cast<int>(n));
+#else
+    return expf(x);
+#endif
+}
+
+// The same prefill for RDNA4 and the FP16 (0) and Q4_1 (4) caches: same tiles, same arithmetic, same order of every sum, hence the same output bit for
+// bit. What changes is the orientation. K is matrix A and Q^T matrix B, so a lane owns one head and holds the scores of 8 keys. The maximum and the sum
+// over a tile take one cross-lane operation instead of 4 per head, and P already has the layout of the B operand of V^T P^T: it stays in registers.
+//   Grid: (ceil(T / QW), n_kv), Block: 32 * QW threads = QW query rows, QW / 4 tiles per step (128 threads load one tile).
+//   QW = 8 unpacks each tile for twice as many rows. It gives the same tiles as QW = 4 only without a window, where every row starts at key 0.
+template <int KV_FMT, int QW>
+__global__ void __launch_bounds__(QW * 32) k_hip_flash_prefill_gqa16_rdna4(
+    const float* __restrict__ q,
+    const void* __restrict__ cache_k,
+    const void* __restrict__ cache_v,
+    float* __restrict__ out,
+    const int* __restrict__ d_pos,
+    int T, int n_head, int n_kv, int sw_win, int kv_cap, int sw_mask, float scale) {
+#if GLIMMER_HIP_IS_GFX12
+    static_assert(QW == 4 || QW == 8);
+    constexpr int D = 128, K_TILE = 16, NB = QW / 4;
+    typedef float f32x8_a4 __attribute__((ext_vector_type(8), aligned(4)));
+
+    const int pos0 = *d_pos;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi8 = (lane >> 4) * 8;
+    const int tb   = tid >> 7, t128 = tid & 127;   // which tile of a step this thread loads
+    const int row_base = static_cast<int>(blockIdx.x) * QW;
+    const int row = row_base + wave;
+    const bool row_ok = (row < T);
+    const int kv_h = static_cast<int>(blockIdx.y);
+    const size_t head = static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(kv_h * 16 + l16);
+
+    __shared__ alignas(16) _Float16 s_k[NB][K_TILE][D + 8];    // 4.25 KiB per tile
+    __shared__ alignas(16) _Float16 s_vt[NB][D][K_TILE + 8];   // 6 KiB per tile
+
+    f16_frag_t q_frag[8];
+#pragma unroll
+    for (int dk = 0; dk < 8; ++dk) q_frag[dk] = WmmaF16::zero_frag();
+    if (row_ok) {
+#pragma unroll
+        for (int dk = 0; dk < 8; ++dk) {
+            const f32x8_a4 v = *reinterpret_cast<const f32x8_a4*>(q + head * D + dk * 16 + hi8);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) q_frag[dk][j] = static_cast<_Float16>(v[j] * scale);
+        }
+    }
+
+    // Online softmax state of this lane's head.
+    float m_max = -1e30f, l_sum = 0.0f;
+    f32x8_t o_acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o_acc[i] = f32x8_t{0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int my_abs = pos0 + row;
+    const int min_k_block = (sw_win > 0) ? max(0, (pos0 + row_base) - sw_win + 1) : 0;
+    const int max_k_block = pos0 + min(T - 1, row_base + QW - 1);
+    const int my_k_start  = (sw_win > 0) ? max(0, my_abs - sw_win + 1) : 0;
+    const int ring = (kv_cap > 1) ? kv_cap : 0;
+
+    KvTileLoads next;
+    int s0 = kv_ring_wrap(fa_sw_slot(min_k_block, kv_cap, sw_mask) + tb * K_TILE, ring);
+    kv_tile_issue<KV_FMT>(next, cache_k, cache_v, t128, kv_h, n_kv, min_k_block + tb * K_TILE, s0, ring, max_k_block);
+
+    for (int k0 = min_k_block; k0 <= max_k_block; k0 += NB * K_TILE) {
+        kv_tile_store<KV_FMT>(next, t128, s_k[tb], s_vt[tb]);   // waits for the loads issued one step earlier
+        s0 = kv_ring_wrap(s0 + NB * K_TILE, ring);
+        if (k0 + NB * K_TILE <= max_k_block)
+            kv_tile_issue<KV_FMT>(next, cache_k, cache_v, t128, kv_h, n_kv, k0 + (NB + tb) * K_TILE, s0, ring, max_k_block);
+        hip_dev::lds_barrier();   // orders LDS only: loads of the next step stay in flight
+
+        if (row_ok) {
+#pragma unroll
+            for (int b = 0; b < NB; ++b) {
+                const int kb = k0 + b * K_TILE;
+                if (kb > my_abs || kb + K_TILE <= my_k_start) continue;
+                const bool whole = kb >= my_k_start && kb + K_TILE - 1 <= my_abs;   // no key of this tile is masked
+                auto masked = [&](int e) { const int kp = kb + hi8 + e; return kp < my_k_start || kp > my_abs; };
+
+                // 1. K Q^T: S[key = hi8 + e, head = l16]
+                f16_frag_t frag[8];
+#pragma unroll
+                for (int dk = 0; dk < 8; ++dk) frag[dk] = WmmaF16::load_frag(&s_k[b][l16][dk * 16 + hi8]);
+                __builtin_amdgcn_sched_barrier(0);   // all loads first, else LLVM waits for each one separately
+                f32x8_t s = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+                for (int dk = 0; dk < 8; ++dk) s = WmmaF16::mma(frag[dk], q_frag[dk], s);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) frag[dt] = WmmaF16::load_frag(&s_vt[b][dt * 16 + l16][hi8]);
+                __builtin_amdgcn_sched_barrier(0);
+
+                // 2. Online softmax over the 16 keys: 8 in this lane, 8 in the lane of the other half
+                if (!whole) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) s[e] = masked(e) ? -1e30f : s[e];
+                }
+                float m = s[0];
+#pragma unroll
+                for (int e = 1; e < 8; ++e) m = fmaxf(m, s[e]);
+                m = fmaxf(m, swap_half_f(m));
+                float alpha = 1.0f;
+                if (m > m_max) {   // rare: rescale what has been summed up so far
+                    alpha = (m_max > -1e29f) ? expf(m_max - m) : 0.0f;
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) o_acc[dt] *= alpha;
+                    m_max = m;
+                }
+                float p[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) p[e] = exp_nonpos(s[e] - m_max);
+                if (!whole) {
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) p[e] = masked(e) ? 0.0f : p[e];
+                }
+                const float half = ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+                l_sum = fmaf(l_sum, alpha, half + swap_half_f(half));
+                f16_frag_t pf;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) pf[e] = static_cast<_Float16>(p[e]);
+
+                // 3. V^T P^T: O[dim = dt * 16 + hi8 + e, head = l16]
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) o_acc[dt] = WmmaF16::mma(frag[dt], pf, o_acc[dt]);
+            }
+        }
+        hip_dev::lds_barrier();
+    }
+
+    if (row_ok) {
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) *reinterpret_cast<f32x8_a4*>(out + head * D + dt * 16 + hi8) = o_acc[dt] * inv_l;
+    }
+#else
+    (void)q; (void)cache_k; (void)cache_v; (void)out; (void)d_pos;
+    (void)T; (void)n_head; (void)n_kv; (void)sw_win; (void)kv_cap; (void)sw_mask; (void)scale;
+#endif
+}
+
 }  // namespace detail
 
 inline bool g_kv_prefetch = true;   // GLIMMER_KV_PREFETCH=0 returns to the element-wise tile loader for every KV format
+inline bool g_prefill_rdna4 = true; // GLIMMER_PREFILL_ATTN=0 keeps k_hip_flash_prefill_gqa16_wmma on RDNA4
 
 // Dispatch Wave32 FP16 WMMA FlashAttention-2 Prefill for GQA 16:1 (head_dim=128).
 // Returns false on RDNA2 (no WMMA) or unsupported shapes so caller uses scalar Wave32 FlashPrefill.
 inline bool launch_flash_prefill_wmma(
     int kv_fmt, const float* q, const void* cache_k, const void* cache_v, float* out,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, float scale, hipStream_t stream) {
+    int sw_win, int kv_cap, float scale, hipStream_t stream, bool is_rdna4 = false) {
     if (!strata::glimmer::hip_wmma::device_has_wmma() ||
         head_dim != 128 || n_kv <= 0 || (n_head / n_kv) != 16 || (n_head % n_kv) != 0 || T < 16) {
         return false;
@@ -426,6 +586,17 @@ inline bool launch_flash_prefill_wmma(
     const int sw_mask = (kv_cap <= 0) ? -1 : (((kv_cap & (kv_cap - 1)) == 0) ? (kv_cap - 1) : 0);
     const dim3 grid(static_cast<unsigned>((T + 3) / 4), static_cast<unsigned>(n_kv));
     const bool prefetch = g_kv_prefetch && (kv_cap <= 0 || kv_cap >= 16);
+    if (is_rdna4 && g_prefill_rdna4 && prefetch && (kv_fmt == 0 || kv_fmt == 4)) {
+        // 8 rows per group need a cache without window and ring: the second tile of a step may start past the last key.
+        const bool wide = sw_win <= 0 && kv_cap <= 0;
+        const int rows = wide ? 8 : 4;
+        const dim3 g(static_cast<unsigned>((T + rows - 1) / rows), static_cast<unsigned>(n_kv));
+        const auto k = kv_fmt == 0 ? (wide ? detail::k_hip_flash_prefill_gqa16_rdna4<0, 8> : detail::k_hip_flash_prefill_gqa16_rdna4<0, 4>)
+                                   : (wide ? detail::k_hip_flash_prefill_gqa16_rdna4<4, 8> : detail::k_hip_flash_prefill_gqa16_rdna4<4, 4>);
+        k<<<g, static_cast<unsigned>(rows * 32), 0, stream>>>(
+            q, cache_k, cache_v, out, d_pos, T, n_head, n_kv, sw_win, kv_cap, sw_mask, scale);
+        return hipGetLastError() == hipSuccess;
+    }
     switch (kv_fmt) {
         case 0:
             (prefetch ? detail::k_hip_flash_prefill_gqa16_wmma<0, true> : detail::k_hip_flash_prefill_gqa16_wmma<0, false>)<<<grid, 128, 0, stream>>>(

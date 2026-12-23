@@ -1078,6 +1078,7 @@ struct GlimmerEngine::Impl {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
         }
         if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
+        if (const char* e = std::getenv("GLIMMER_PREFILL_ATTN"); e && *e) hip_fa::g_prefill_rdna4 = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_GEMM_PREFETCH"); e && *e) hip_wmma::detail::g_gemm_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
             e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
@@ -2642,12 +2643,12 @@ struct GlimmerEngine::Impl {
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
-        // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, 13.6 KiB LDS).
+        // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, at most 21 KiB LDS).
         if (T > 16 && gqa16_std && w.has_wmma &&
             hip_fa::launch_flash_prefill_wmma(
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                sw_win, kv_cap, attn_scale, w.stream)) {
+                sw_win, kv_cap, attn_scale, w.stream, w.is_rdna4)) {
             return;
         }
 
