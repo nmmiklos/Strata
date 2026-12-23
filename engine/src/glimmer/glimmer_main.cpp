@@ -1357,7 +1357,9 @@ int run_jobs_mode(GlimmerEngine& engine, const std::string& jobs_path, const std
         return 1;
     }
 
-    const int32_t kTopK = 64;
+    // Logits stored per teacher-forced position. GLIMMER_TF_TOPK=1024 makes KL and NLL nearly exact; with 64 a few percent of the targets are missing.
+    int32_t kTopK = 64;
+    if (const char* e = std::getenv("GLIMMER_TF_TOPK"); e && *e) kTopK = std::clamp(std::atoi(e), 1, 4096);
     SampleOptions greedy;
     greedy.temperature = 0.0f;
 
