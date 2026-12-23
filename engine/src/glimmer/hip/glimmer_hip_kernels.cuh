@@ -977,10 +977,21 @@ __host__ __device__ __forceinline__ int kv8_stride(int n_kv, int head_dim) {
     return n_kv * head_dim + (n_kv * head_dim / 32) * 2;
 }
 
+// Sum over the 32 lanes of a wave, the same value on every lane. The distances run 16, 8, 4, 2, 1 on both paths, so the additions and the result are
+// the same bit for bit. DPP reads the other lane's register directly; the shuffle intrinsics go through group memory, once per step.
 __device__ __forceinline__ float lane_sum(float v) {
+#if GLIMMER_HIP_IS_RDNA_W32
+    v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
     return __shfl_sync(0xffffffffu, v, 0);
+#endif
 }
 
 // Per-head RMSNorm on Q and K + interleaved/split RoPE on sliding layers, plus append K/V to Q8 cache.
