@@ -76,18 +76,21 @@ std::vector<float> linear(VisionCpu& cpu, int qtype, int T, int N, int K) {
     Weights w(qtype, N, K, 100u + N);
     Values x(static_cast<size_t>(T) * K, 1), y(static_cast<size_t>(T) * N), bias(N, 2);
     std::vector<float> all;
-    for (bool gelu : {false, true}) {
-        cpu.linear(w.view, bias.p(), x.p(), y.p(), T, gelu);
+    for (int pass = 0; pass < 4; ++pass) {
+        const bool gelu = pass & 1;
+        const float* b = pass < 2 ? bias.p() : nullptr;           // the patch embedding and the projector have no bias
+        cpu.linear(w.view, b, x.p(), y.p(), T, gelu);
         for (int t = 0; t < T; ++t) {
             for (int n = 0; n < N; ++n) {
-                double s = bias.p()[n], size = std::fabs(s);
+                double s = b ? b[n] : 0.0, size = std::fabs(s);
                 for (int k = 0; k < K; ++k) {
                     const double v = static_cast<double>(x.p()[static_cast<size_t>(t) * K + k]) * w.values[static_cast<size_t>(n) * K + k];
                     s += v;
                     size += std::fabs(v);
                 }
                 if (gelu) s *= 0.5 * (1.0 + std::erf(s / std::sqrt(2.0)));
-                check(std::fabs(y.p()[static_cast<size_t>(t) * N + n] - s) <= 1e-6 * (1.0 + size), gelu ? "linear + GELU" : "linear", T, N, K);
+                check(std::fabs(y.p()[static_cast<size_t>(t) * N + n] - s) <= 1e-6 * (1.0 + size),
+                      b ? (gelu ? "linear + GELU" : "linear") : (gelu ? "linear + GELU, no bias" : "linear, no bias"), T, N, K);
             }
         }
         all.insert(all.end(), y.p(), y.p() + static_cast<size_t>(T) * N);
@@ -129,6 +132,55 @@ std::vector<float> attention(VisionCpu& cpu, int T, int heads, int D) {
     return all;
 }
 
+// GELU itself, closer than the linear layers can check it (their tolerance grows with the size of the sum).
+std::vector<float> gelu_alone(VisionCpu& cpu, int T, int N) {
+    Values y(static_cast<size_t>(T) * N);
+    std::vector<double> x(static_cast<size_t>(T) * N);
+    for (size_t i = 0; i < x.size(); ++i) {
+        y.p()[i] = static_cast<float>(-12.0 + 24.0 * static_cast<double>((i * 7919) % 4801) / 4800.0);
+        x[i] = y.p()[i];
+    }
+    cpu.gelu(y.p(), T, N);
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double want = 0.5 * x[i] * std::erfc(-x[i] / std::sqrt(2.0));
+        check(std::fabs(y.p()[i] - want) <= 4e-7 * (1.0 + std::fabs(x[i])), "gelu()", T, N, static_cast<int>(i));
+    }
+    check(y.intact(), "gelu(): wrote outside its rows", T, N);
+    return {y.p(), y.p() + x.size()};
+}
+
+// Attention with chosen scores: key `at` scores `gap` more than every other key, in every query. scale is 1, so the scores are exact.
+std::vector<float> attention_scores(VisionCpu& cpu, int T, int at, float gap, bool big_wins) {
+    const int D = 8;
+    const size_t n = static_cast<size_t>(T) * D, np = panel_floats(T, 1, D);
+    Values q(n), k(n), v(n), out(n), kp(np), vp(np);
+    for (int t = 0; t < T; ++t) {
+        q.p()[t * D] = 1.0f;
+        for (int d = 0; d < D; ++d) v.p()[t * D + d] = t == at ? (big_wins ? 0.5f : 0.0f) : 1.0f;
+    }
+    k.p()[at * D] = gap;
+    cpu.attention(q.p(), k.p(), v.p(), out.p(), kp.p(), vp.p(), T, static_cast<size_t>(D), 1, 1.0f);
+    // big_wins: the answer is the value of the key with the large score, however large it is (exp must not overflow).
+    // Otherwise that key has value 0 and the others, all with weight e^-gap, give the answer: small weights must not get lost.
+    const double others = (T - 1) * std::exp(-static_cast<double>(gap));
+    const double want = big_wins ? (0.5 + others) / (1.0 + others) : others / (1.0 + others);
+    for (size_t i = 0; i < n; ++i) {
+        check(std::fabs(out.p()[i] - want) <= 2e-5 * want, big_wins ? "attention: one large score" : "attention: small weights", T, at, static_cast<int>(gap));
+    }
+    check(out.intact() && kp.intact() && vp.intact(), "attention: wrote outside its rows", T, at);
+    return {out.p(), out.p() + n};
+}
+
+// A NaN in one key must reach every query of its head and no other head.
+void attention_nan_key(VisionCpu& cpu, int T) {
+    const int heads = 2, D = 8, H = heads * D;
+    const size_t n = static_cast<size_t>(T) * H, np = panel_floats(T, heads, D);
+    Values q(n, 1), k(n, 2), v(n, 3), out(n), kp(np), vp(np);
+    k.p()[(T / 2) * H + D + 3] = std::numeric_limits<float>::quiet_NaN();     // the second head
+    cpu.attention(q.p(), k.p(), v.p(), out.p(), kp.p(), vp.p(), T, static_cast<size_t>(H), heads, 0.7f);
+    for (int i = 0; i < static_cast<int>(n); ++i) check(std::isnan(out.p()[i]) == (i % H >= D), "attention: a NaN in one key", T, i);
+}
+
 std::vector<float> everything(int threads) {
     VisionCpu cpu(threads, 600, 65);
     std::vector<float> all;
@@ -142,6 +194,20 @@ std::vector<float> everything(int threads) {
     }
     for (int T : {1, 7, 23, 24, 25, 31, 33, 255, 256, 257, 513}) add(attention(cpu, T, 2, 33));
     for (int D : {1, 7, 8, 31, 32, 63, 64, 65}) add(attention(cpu, 27, 3, D));
+    for (int N : {1, 7, 8, 9, 33}) add(gelu_alone(cpu, 5, N));
+    for (int T : {2, 13, 513}) {
+        for (int at : {0, 5, T - 4}) {
+            if (at < 0 || at >= T) continue;
+            for (float gap : {100.0f, 200.0f, 2000.0f}) add(attention_scores(cpu, T, at, gap, true));
+            for (float gap : {0.34375f, 1.0f, 13.0f, 30.0f, 60.0f}) add(attention_scores(cpu, T, at, gap, false));
+        }
+        attention_nan_key(cpu, T);
+    }
+    {
+        // As the encoder makes it for a large image: here the attention, not the linear layers, decides the size of the scratch.
+        VisionCpu large(threads, 1825, 65);
+        add(attention(large, 1825, 1, 65));
+    }
     for (int n : {0, 1, 7, 1023}) {
         std::vector<std::atomic<int>> hits(static_cast<size_t>(n));
         cpu.parallel_for(n, [&](int i, int) { hits[static_cast<size_t>(i)]++; });
