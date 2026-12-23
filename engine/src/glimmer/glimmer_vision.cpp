@@ -4,6 +4,7 @@
 #include "glimmer_protocol.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_host_dequant.hpp"
+#include "glimmer_vision_cpu.hpp"
 #if defined(STRATA_VISION_CUDA)
 #include "glimmer_vision_cuda.hpp"
 #endif
@@ -25,350 +26,9 @@
 #include <thread>
 #include <vector>
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
-#define GLIMMER_VISION_GCC_X64_DISPATCH 1
-#include <immintrin.h>
-#elif defined(_MSC_VER) && defined(__AVX2__)
-#define GLIMMER_VISION_MSVC_AVX2 1
-#include <immintrin.h>
-#include <intrin.h>
-#endif
-
 namespace strata::glimmer {
 
 namespace {
-
-inline float gelu_f32(float x) noexcept {
-    return 0.5f * x * (1.0f + std::erff(x * 0.70710678118654752440f));
-}
-
-inline float dot_row_q4_k_scalar(const uint8_t* wrow, const float* x, int n_in) noexcept {
-    const int nb = n_in >> 8;
-    float acc = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const uint8_t* blk = wrow + static_cast<size_t>(b) * 144;
-        const float d = fp16_bits_to_f32(rd_u16_le(blk));
-        const float dmin = fp16_bits_to_f32(rd_u16_le(blk + 2));
-        const uint8_t* sc12 = blk + 4;
-        const uint8_t* qs = blk + 16;
-        const float* xb = x + b * 256;
-        int is = 0;
-        for (int g = 0; g < 4; ++g) {
-            uint8_t s0 = 0, m0 = 0, s1 = 0, m1 = 0;
-            decode_k4_scale_min(is + 0, sc12, s0, m0);
-            decode_k4_scale_min(is + 1, sc12, s1, m1);
-            const float d0 = d * static_cast<float>(s0), mn0 = dmin * static_cast<float>(m0);
-            const float d1 = d * static_cast<float>(s1), mn1 = dmin * static_cast<float>(m1);
-            float qsum0 = 0.0f, xsum0 = 0.0f;
-            float qsum1 = 0.0f, xsum1 = 0.0f;
-            for (int l = 0; l < 32; ++l) {
-                const float x0 = xb[g * 64 + l];
-                const float x1 = xb[g * 64 + 32 + l];
-                qsum0 += static_cast<float>(qs[l] & 0x0Fu) * x0;
-                xsum0 += x0;
-                qsum1 += static_cast<float>(qs[l] >> 4) * x1;
-                xsum1 += x1;
-            }
-            acc += (d0 * qsum0 - mn0 * xsum0) + (d1 * qsum1 - mn1 * xsum1);
-            qs += 32;
-            is += 2;
-        }
-    }
-    return acc;
-}
-
-float dot_row_scalar(int qtype, const uint8_t* wrow, const float* x, int n_in) {
-    float acc = 0.0f;
-    if (qtype == 0) {
-        const float* wf = reinterpret_cast<const float*>(wrow);
-        for (int i = 0; i < n_in; ++i) acc += wf[i] * x[i];
-        return acc;
-    }
-    if (qtype == 30) {
-        for (int i = 0; i < n_in; ++i) {
-            acc += bf16_bits_to_f32(rd_u16_le(wrow + static_cast<size_t>(i) * 2)) * x[i];
-        }
-        return acc;
-    }
-    if (qtype == 1) {
-        for (int i = 0; i < n_in; ++i) {
-            acc += fp16_bits_to_f32(rd_u16_le(wrow + static_cast<size_t>(i) * 2)) * x[i];
-        }
-        return acc;
-    }
-    if (qtype == 8) {
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
-            const float* xb = x + b * 32;
-            float s = 0.0f;
-            for (int j = 0; j < 32; ++j) s += static_cast<float>(qs[j]) * xb[j];
-            acc += d * s;
-        }
-        return acc;
-    }
-    if (qtype == 3) {
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 20;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const float m = fp16_bits_to_f32(rd_u16_le(blk + 2));
-            const uint8_t* qs = blk + 4;
-            const float* xb = x + b * 32;
-            float s = 0.0f, sx = 0.0f;
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t qb = qs[j];
-                const float x0 = xb[j];
-                const float x1 = xb[j + 16];
-                s  += static_cast<float>(qb & 0x0Fu) * x0 + static_cast<float>(qb >> 4) * x1;
-                sx += x0 + x1;
-            }
-            acc += d * s + m * sx;
-        }
-        return acc;
-    }
-    if (qtype == 12) {
-        return dot_row_q4_k_scalar(wrow, x, n_in);
-    }
-    // Generic fallback for any other GGUF quant format (Q4_0, Q5_*, Q6_K, IQ*, MXFP4, NVFP4, Q2_0).
-    thread_local std::vector<float> tmp_row;
-    if (static_cast<int>(tmp_row.size()) < n_in) tmp_row.resize(static_cast<size_t>(n_in));
-    if (!dequant_row(qtype, wrow, tmp_row.data(), n_in)) {
-        throw std::runtime_error("Unsupported vision weight qtype: " + std::to_string(qtype));
-    }
-    for (int i = 0; i < n_in; ++i) acc += tmp_row[i] * x[i];
-    return acc;
-}
-
-#if defined(GLIMMER_VISION_GCC_X64_DISPATCH)
-__attribute__((target("avx2,fma")))
-inline float hsum256_avx2(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    lo = _mm_add_ps(lo, hi);
-    __m128 sh = _mm_movehdup_ps(lo);
-    lo = _mm_add_ps(lo, sh);
-    sh = _mm_movehl_ps(sh, lo);
-    lo = _mm_add_ss(lo, sh);
-    return _mm_cvtss_f32(lo);
-}
-
-__attribute__((target("avx2,fma")))
-float dot_row_avx2(int qtype, const uint8_t* wrow, const float* x, int n_in) {
-    if (qtype == 0) {
-        __m256 vsum = _mm256_setzero_ps();
-        const float* wf = reinterpret_cast<const float*>(wrow);
-        int i = 0;
-        for (; i + 7 < n_in; i += 8) {
-            vsum = _mm256_fmadd_ps(_mm256_loadu_ps(wf + i), _mm256_loadu_ps(x + i), vsum);
-        }
-        float acc = hsum256_avx2(vsum);
-        for (; i < n_in; ++i) acc += wf[i] * x[i];
-        return acc;
-    }
-    if (qtype == 30) {
-        __m256 vsum = _mm256_setzero_ps();
-        const uint16_t* wb = reinterpret_cast<const uint16_t*>(wrow);
-        int i = 0;
-        for (; i + 7 < n_in; i += 8) {
-            const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + i));
-            const __m256i f32i = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
-            vsum = _mm256_fmadd_ps(_mm256_castsi256_ps(f32i), _mm256_loadu_ps(x + i), vsum);
-        }
-        float acc = hsum256_avx2(vsum);
-        for (; i < n_in; ++i) acc += bf16_bits_to_f32(wb[i]) * x[i];
-        return acc;
-    }
-    if (qtype == 8) {
-        float acc = 0.0f;
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
-            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
-            const float* xb = x + b * 32;
-            __m256 s = _mm256_setzero_ps();
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), _mm256_loadu_ps(xb + 0), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), _mm256_loadu_ps(xb + 8), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), _mm256_loadu_ps(xb + 16), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), _mm256_loadu_ps(xb + 24), s);
-            acc += d * hsum256_avx2(s);
-        }
-        return acc;
-    }
-    if (qtype == 3) {
-        float acc = 0.0f;
-        const __m128i mask0f = _mm_set1_epi8(0x0F);
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 20;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const float m = fp16_bits_to_f32(rd_u16_le(blk + 2));
-            const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 4));
-            const __m128i lo = _mm_and_si128(qb, mask0f);
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
-            const float* xb = x + b * 32;
-            const __m256 x0 = _mm256_loadu_ps(xb + 0);
-            const __m256 x1 = _mm256_loadu_ps(xb + 8);
-            const __m256 x2 = _mm256_loadu_ps(xb + 16);
-            const __m256 x3 = _mm256_loadu_ps(xb + 24);
-            __m256 s = _mm256_setzero_ps();
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), x0, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), x1, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), x2, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), x3, s);
-            const __m256 sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            acc += d * hsum256_avx2(s) + m * hsum256_avx2(sx);
-        }
-        return acc;
-    }
-    if (qtype == 12) {
-        float acc = 0.0f;
-        const __m128i mask0f = _mm_set1_epi8(0x0F);
-        const int nb = n_in >> 8;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 144;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const float dmin = fp16_bits_to_f32(rd_u16_le(blk + 2));
-            const uint8_t* sc12 = blk + 4;
-            const uint8_t* qs = blk + 16;
-            const float* xb = x + b * 256;
-            int is = 0;
-            for (int g = 0; g < 4; ++g) {
-                uint8_t s0 = 0, m0 = 0, s1 = 0, m1 = 0;
-                decode_k4_scale_min(is + 0, sc12, s0, m0);
-                decode_k4_scale_min(is + 1, sc12, s1, m1);
-                const float d0 = d * static_cast<float>(s0), mn0 = dmin * static_cast<float>(m0);
-                const float d1 = d * static_cast<float>(s1), mn1 = dmin * static_cast<float>(m1);
-                __m256 qsum0 = _mm256_setzero_ps(), xsum0 = _mm256_setzero_ps();
-                __m256 qsum1 = _mm256_setzero_ps(), xsum1 = _mm256_setzero_ps();
-                for (int h = 0; h < 2; ++h) {
-                    const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + h * 16));
-                    const __m128i lo = _mm_and_si128(qb, mask0f);
-                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
-                    const float* x0p = xb + g * 64 + h * 16;
-                    const float* x1p = xb + g * 64 + 32 + h * 16;
-                    const __m256 x0a = _mm256_loadu_ps(x0p + 0);
-                    const __m256 x0b = _mm256_loadu_ps(x0p + 8);
-                    const __m256 x1a = _mm256_loadu_ps(x1p + 0);
-                    const __m256 x1b = _mm256_loadu_ps(x1p + 8);
-                    qsum0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), x0a, qsum0);
-                    qsum0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), x0b, qsum0);
-                    xsum0 = _mm256_add_ps(xsum0, _mm256_add_ps(x0a, x0b));
-                    qsum1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), x1a, qsum1);
-                    qsum1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), x1b, qsum1);
-                    xsum1 = _mm256_add_ps(xsum1, _mm256_add_ps(x1a, x1b));
-                }
-                acc += (d0 * hsum256_avx2(qsum0) - mn0 * hsum256_avx2(xsum0)) +
-                       (d1 * hsum256_avx2(qsum1) - mn1 * hsum256_avx2(xsum1));
-                qs += 32;
-                is += 2;
-            }
-        }
-        return acc;
-    }
-    return dot_row_scalar(qtype, wrow, x, n_in);
-}
-
-inline bool cpu_has_avx2_fma() noexcept {
-    static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-    return ok;
-}
-#elif defined(GLIMMER_VISION_MSVC_AVX2)
-inline float hsum256_avx2(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    lo = _mm_add_ps(lo, hi);
-    __m128 sh = _mm_movehdup_ps(lo);
-    lo = _mm_add_ps(lo, sh);
-    sh = _mm_movehl_ps(sh, lo);
-    lo = _mm_add_ss(lo, sh);
-    return _mm_cvtss_f32(lo);
-}
-
-float dot_row_avx2(int qtype, const uint8_t* wrow, const float* x, int n_in) {
-    if (qtype == 0) {
-        __m256 vsum = _mm256_setzero_ps();
-        const float* wf = reinterpret_cast<const float*>(wrow);
-        int i = 0;
-        for (; i + 7 < n_in; i += 8) {
-            vsum = _mm256_fmadd_ps(_mm256_loadu_ps(wf + i), _mm256_loadu_ps(x + i), vsum);
-        }
-        float acc = hsum256_avx2(vsum);
-        for (; i < n_in; ++i) acc += wf[i] * x[i];
-        return acc;
-    }
-    if (qtype == 8) {
-        float acc = 0.0f;
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 34;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const __m128i q0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 2));
-            const __m128i q1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 18));
-            const float* xb = x + b * 32;
-            __m256 s = _mm256_setzero_ps();
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), _mm256_loadu_ps(xb + 0), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), _mm256_loadu_ps(xb + 8), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), _mm256_loadu_ps(xb + 16), s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), _mm256_loadu_ps(xb + 24), s);
-            acc += d * hsum256_avx2(s);
-        }
-        return acc;
-    }
-    if (qtype == 3) {
-        float acc = 0.0f;
-        const __m128i mask0f = _mm_set1_epi8(0x0F);
-        const int nb = n_in >> 5;
-        for (int b = 0; b < nb; ++b) {
-            const uint8_t* blk = wrow + static_cast<size_t>(b) * 20;
-            const float d = fp16_bits_to_f32(rd_u16_le(blk));
-            const float m = fp16_bits_to_f32(rd_u16_le(blk + 2));
-            const __m128i qb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 4));
-            const __m128i lo = _mm_and_si128(qb, mask0f);
-            const __m128i hi = _mm_and_si128(_mm_srli_epi16(qb, 4), mask0f);
-            const float* xb = x + b * 32;
-            const __m256 x0 = _mm256_loadu_ps(xb + 0);
-            const __m256 x1 = _mm256_loadu_ps(xb + 8);
-            const __m256 x2 = _mm256_loadu_ps(xb + 16);
-            const __m256 x3 = _mm256_loadu_ps(xb + 24);
-            __m256 s = _mm256_setzero_ps();
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), x0, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), x1, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), x2, s);
-            s = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), x3, s);
-            const __m256 sx = _mm256_add_ps(_mm256_add_ps(x0, x1), _mm256_add_ps(x2, x3));
-            acc += d * hsum256_avx2(s) + m * hsum256_avx2(sx);
-        }
-        return acc;
-    }
-    return dot_row_scalar(qtype, wrow, x, n_in);
-}
-
-inline bool cpu_has_avx2_fma() noexcept {
-    static const bool ok = []() {
-        int info[4] = {};
-        __cpuid(info, 0);
-        if (info[0] < 7) return false;
-        __cpuidex(info, 7, 0);
-        const bool avx2 = (info[1] & (1 << 5)) != 0;
-        __cpuid(info, 1);
-        const bool fma = (info[2] & (1 << 12)) != 0;
-        return avx2 && fma;
-    }();
-    return ok;
-}
-#endif
-
-inline float dot_row(int qtype, const uint8_t* wrow, const float* x, int n_in) {
-#if defined(GLIMMER_VISION_GCC_X64_DISPATCH) || defined(GLIMMER_VISION_MSVC_AVX2)
-    if (cpu_has_avx2_fma()) return dot_row_avx2(qtype, wrow, x, n_in);
-#endif
-    return dot_row_scalar(qtype, wrow, x, n_in);
-}
 
 struct RawTensor {
     const uint8_t* data = nullptr;
@@ -404,8 +64,9 @@ inline uint16_t f32_to_bf16_rne_host(float v) noexcept {
 }
 #endif
 
-void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
-                  bool use_gpu = false, bool x_staged = false) {
+// y[T, n_out] = x[T, n_in] * W^T + bias, optionally followed by GELU.
+void linear_batch(vision_cpu::VisionCpu& cpu, const RawTensor& w, const float* bias, const float* x, float* y, int T,
+                  bool use_gpu = false, bool x_staged = false, bool gelu = false) {
     const int N = w.n_out;
     const int K = w.n_in;
     if (T <= 0 || N <= 0) return;
@@ -444,38 +105,17 @@ void linear_batch(const RawTensor& w, const float* bias, const float* x, float* 
                     for (int n = 0; n < N; ++n) yt[n] += bias[n];
                 }
             }
+            if (gelu) cpu.gelu(y, T, N);
             return;
         }
     }
 #endif
-    const int workers = std::max(1, std::min(n_threads, N));
-    auto run_range = [&](int r0, int r1) {
-        for (int n = r0; n < r1; ++n) {
-            const uint8_t* wrow = w.data + static_cast<size_t>(n) * w.row_bytes;
-            const float b = bias ? bias[n] : 0.0f;
-            for (int t = 0; t < T; ++t) {
-                y[static_cast<size_t>(t) * N + n] =
-                    dot_row(w.qtype, wrow, x + static_cast<size_t>(t) * K, K) + b;
-            }
-        }
-    };
-    if (workers <= 1) {
-        run_range(0, N);
-        return;
-    }
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(workers));
-    const int per = (N + workers - 1) / workers;
-    for (int i = 0; i < workers; ++i) {
-        const int r0 = i * per;
-        const int r1 = std::min(N, r0 + per);
-        if (r0 < r1) pool.emplace_back(run_range, r0, r1);
-    }
-    for (auto& th : pool) th.join();
+    cpu.linear(CpuMatrixView{w.data, w.qtype, K, N, w.row_bytes}, bias, x, y, T, gelu);
 }
 
-void layer_norm_batch(const float* x, const float* w, const float* b, float* y, int T, int H, float eps) {
-    for (int t = 0; t < T; ++t) {
+void layer_norm_batch(vision_cpu::VisionCpu& cpu, const float* x, const float* w, const float* b, float* y,
+                      int T, int H, float eps) {
+    cpu.parallel_for(T, [&](int t, int) {
         const float* xr = x + static_cast<size_t>(t) * H;
         float* yr = y + static_cast<size_t>(t) * H;
         double mean = 0.0;
@@ -490,11 +130,18 @@ void layer_norm_batch(const float* x, const float* w, const float* b, float* y, 
         for (int i = 0; i < H; ++i) {
             yr[i] = (xr[i] - static_cast<float>(mean)) * inv * w[i] + (b ? b[i] : 0.0f);
         }
-    }
+    });
 }
 
-void rms_norm_inplace_no_weight(float* x, int T, int H, float eps) noexcept {
-    for (int t = 0; t < T; ++t) {
+void add_batch(vision_cpu::VisionCpu& cpu, float* x, const float* y, int T, int H) {
+    cpu.parallel_for(T, [&](int t, int) {
+        const size_t row = static_cast<size_t>(t) * H;
+        for (int i = 0; i < H; ++i) x[row + i] += y[row + i];
+    });
+}
+
+void rms_norm_inplace_no_weight(vision_cpu::VisionCpu& cpu, float* x, int T, int H, float eps) {
+    cpu.parallel_for(T, [&](int t, int) {
         float* row = x + static_cast<size_t>(t) * H;
         double sum_sq = 0.0;
         for (int i = 0; i < H; ++i) {
@@ -505,7 +152,7 @@ void rms_norm_inplace_no_weight(float* x, int T, int H, float eps) noexcept {
         for (int i = 0; i < H; ++i) {
             row[i] *= inv;
         }
-    }
+    });
 }
 
 } // namespace
@@ -743,33 +390,33 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
     }
     raw_guard.reset();
 
-    // Patch embedding: [n_patches, H]
-    const int patch_k = 3 * P * P;
-    const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
-    const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
-    std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
-    std::vector<float> patch_buf(static_cast<size_t>(patch_k));
+    vision_cpu::VisionCpu cpu(n_threads, n_patches, head_dim);
+    std::vector<float> x(static_cast<size_t>(n_patches) * H);
+    std::vector<float> norm(static_cast<size_t>(n_patches) * H);
 
-    for (int py = 0; py < grid; ++py) {
-        for (int px = 0; px < grid; ++px) {
-            const int pid = py * grid + px;
+    // Patch embedding: [n_patches, H]. A still image feeds the same pixels to both temporal kernels.
+    {
+        const int patch_k = 3 * P * P;
+        std::vector<float> patches(static_cast<size_t>(n_patches) * patch_k);
+        for (int pid = 0; pid < n_patches; ++pid) {
+            const int py = pid / grid, px = pid % grid;
+            float* dst = patches.data() + static_cast<size_t>(pid) * patch_k;
             for (int c = 0; c < 3; ++c) {
                 for (int dy = 0; dy < P; ++dy) {
                     const size_t src = (static_cast<size_t>(c) * S + (py * P + dy)) * S + (px * P);
-                    std::memcpy(patch_buf.data() + (c * P + dy) * P, pix.data() + src, P * sizeof(float));
+                    std::memcpy(dst + (c * P + dy) * P, pix.data() + src, P * sizeof(float));
                 }
             }
-            float* dst = x.data() + static_cast<size_t>(pid) * H;
-            for (int h = 0; h < H; ++h) {
-                const float* w0 = pw0 + static_cast<size_t>(h) * patch_k;
-                float acc = 0.0f;
-                for (int k = 0; k < patch_k; ++k) acc += w0[k] * patch_buf[k];
-                if (pw1) {
-                    const float* w1 = pw1 + static_cast<size_t>(h) * patch_k;
-                    for (int k = 0; k < patch_k; ++k) acc += w1[k] * patch_buf[k];
-                }
-                dst[h] = acc;
-            }
+        }
+        const auto embed = [&](const RawTensor& w, const char* label, float* dst) {
+            const RawTensor flat{reinterpret_cast<const uint8_t*>(Impl::as_f32(w, label)), kQTypeF32, patch_k, H,
+                                 static_cast<size_t>(patch_k) * sizeof(float)};
+            linear_batch(cpu, flat, nullptr, patches.data(), dst, n_patches);
+        };
+        embed(impl_->patch_w0, "patch_w0", x.data());
+        if (impl_->patch_w1.data) {
+            embed(impl_->patch_w1, "patch_w1", norm.data());
+            add_batch(cpu, x.data(), norm.data(), n_patches, H);
         }
     }
 
@@ -801,55 +448,61 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
     }
 
     // Pre-LN
-    std::vector<float> norm(static_cast<size_t>(n_patches) * H);
     std::vector<float> q(static_cast<size_t>(n_patches) * H);
     std::vector<float> k(static_cast<size_t>(n_patches) * H);
     std::vector<float> v(static_cast<size_t>(n_patches) * H);
     std::vector<float> attn_out(static_cast<size_t>(n_patches) * H);
     std::vector<float> branch(static_cast<size_t>(n_patches) * H);
-    std::vector<float> ffn(static_cast<size_t>(n_patches) * I);
+    // Attention borrows the FFN buffer for its packed keys and values.
+    const size_t kv_floats = vision_cpu::panel_floats(n_patches, n_head, head_dim);
+    std::vector<float> ffn(std::max(static_cast<size_t>(n_patches) * I, 2 * kv_floats));
 
-    layer_norm_batch(x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
+    layer_norm_batch(cpu, x.data(), Impl::as_f32(impl_->pre_ln_w, "pre_ln_w"),
                      Impl::as_f32(impl_->pre_ln_b, "pre_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
+
+    // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
+    const int half_d = head_dim >> 1;
+    const int qtr_d = half_d >> 1;
+    std::vector<float> rope_cos(static_cast<size_t>(grid) * qtr_d), rope_sin(static_cast<size_t>(grid) * qtr_d);
+    for (int pos = 0; pos < grid; ++pos) {
+        for (int i = 0; i < qtr_d; ++i) {
+            const float freq = std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
+            const float a = static_cast<float>(pos + 1) * freq;
+            rope_cos[static_cast<size_t>(pos) * qtr_d + i] = std::cos(a);
+            rope_sin[static_cast<size_t>(pos) * qtr_d + i] = std::sin(a);
+        }
+    }
+    const auto apply_rope_2d = [&](float* buf) {
+        cpu.parallel_for(n_patches, [&](int t, int) {
+            const size_t pos_w = static_cast<size_t>(t % grid) * qtr_d, pos_h = static_cast<size_t>(t / grid) * qtr_d;
+            const float *cw = rope_cos.data() + pos_w, *sw = rope_sin.data() + pos_w;
+            const float *ch = rope_cos.data() + pos_h, *sh = rope_sin.data() + pos_h;
+            for (int hd = 0; hd < n_head; ++hd) {
+                float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
+                for (int i = 0; i < qtr_d; ++i) {
+                    const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
+                    vptr[2 * i]     = x0 * cw[i] - x1 * sw[i];
+                    vptr[2 * i + 1] = x0 * sw[i] + x1 * cw[i];
+                    const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
+                    vptr[half_d + 2 * i]     = y0 * ch[i] - y1 * sh[i];
+                    vptr[half_d + 2 * i + 1] = y0 * sh[i] + y1 * ch[i];
+                }
+            }
+        });
+    };
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     for (int l = 0; l < impl_->n_layers; ++l) {
         const auto& lw = impl_->layers[l];
-        layer_norm_batch(x.data(), Impl::as_f32(lw.ln1_w, "ln1_w"),
+        layer_norm_batch(cpu, x.data(), Impl::as_f32(lw.ln1_w, "ln1_w"),
                          Impl::as_f32(lw.ln1_b, "ln1_b"),
                          norm.data(), n_patches, H, impl_->eps);
         const bool gpu_on = use_gpu_;
-        linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads, gpu_on, false);
-        linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads, gpu_on, true);
-        linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads, gpu_on, true);
+        linear_batch(cpu, lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, gpu_on, false);
+        linear_batch(cpu, lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, gpu_on, true);
+        linear_batch(cpu, lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, gpu_on, true);
 
-        // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
-        const int half_d = head_dim >> 1;
-        const int qtr_d = half_d >> 1;
-        auto apply_rope_2d = [&](float* buf) {
-            for (int t = 0; t < n_patches; ++t) {
-                const float pos_w = static_cast<float>((t % grid) + 1);
-                const float pos_h = static_cast<float>((t / grid) + 1);
-                for (int hd = 0; hd < n_head; ++hd) {
-                    float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
-                    for (int i = 0; i < qtr_d; ++i) {
-                        const float freq = std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
-                        const float aw = pos_w * freq;
-                        const float cw = std::cos(aw), sw = std::sin(aw);
-                        const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
-                        vptr[2 * i]     = x0 * cw - x1 * sw;
-                        vptr[2 * i + 1] = x0 * sw + x1 * cw;
-
-                        const float ah = pos_h * freq;
-                        const float ch = std::cos(ah), sh = std::sin(ah);
-                        const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
-                        vptr[half_d + 2 * i]     = y0 * ch - y1 * sh;
-                        vptr[half_d + 2 * i + 1] = y0 * sh + y1 * ch;
-                    }
-                }
-            }
-        };
         apply_rope_2d(q.data());
         apply_rope_2d(k.data());
 
@@ -863,61 +516,24 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
         }
 #endif
         if (!attn_done) {
-            std::vector<std::thread> pool;
-            const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
-            for (int th = 0; th < n_threads; ++th) {
-                const int h0 = th * heads_per;
-                const int h1 = std::min(n_head, h0 + heads_per);
-                if (h0 >= h1) break;
-                pool.emplace_back([&, h0, h1]() {
-                    std::vector<float> scores(static_cast<size_t>(n_patches));
-                    for (int hd = h0; hd < h1; ++hd) {
-                        const int d0 = hd * head_dim;
-                        for (int t = 0; t < n_patches; ++t) {
-                            const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
-                            float mx = -std::numeric_limits<float>::infinity();
-                            for (int s = 0; s < n_patches; ++s) {
-                                const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
-                                float dot = 0.0f;
-                                for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
-                                dot *= attn_scale;
-                                scores[s] = dot;
-                                if (dot > mx) mx = dot;
-                            }
-                            float sum = 0.0f;
-                            for (int s = 0; s < n_patches; ++s) {
-                                scores[s] = std::exp(scores[s] - mx);
-                                sum += scores[s];
-                            }
-                            const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                            float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
-                            for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
-                            for (int s = 0; s < n_patches; ++s) {
-                                const float w = scores[s] * inv;
-                                const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
-                                for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
-                            }
-                        }
-                    }
-                });
-            }
-            for (auto& th : pool) th.join();
+            cpu.attention(q.data(), k.data(), v.data(), attn_out.data(), ffn.data(), ffn.data() + kv_floats,
+                          n_patches, H, n_head, attn_scale);
         }
 
-        linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads, gpu_on);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
+        linear_batch(cpu, lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, gpu_on);
+        add_batch(cpu, x.data(), branch.data(), n_patches, H);
 
-        layer_norm_batch(x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
+        layer_norm_batch(cpu, x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
                          Impl::as_f32(lw.ln2_b, "ln2_b"),
                          norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, n_threads, gpu_on);
-        for (float& val : ffn) val = gelu_f32(val);
-        linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads, gpu_on);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
+        linear_batch(cpu, lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, gpu_on,
+                     /*x_staged=*/false, /*gelu=*/true);
+        linear_batch(cpu, lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, gpu_on);
+        add_batch(cpu, x.data(), branch.data(), n_patches, H);
     }
 
     // Post-LN
-    layer_norm_batch(x.data(), Impl::as_f32(impl_->post_ln_w, "post_ln_w"),
+    layer_norm_batch(cpu, x.data(), Impl::as_f32(impl_->post_ln_w, "post_ln_w"),
                      Impl::as_f32(impl_->post_ln_b, "post_ln_b"),
                      x.data(), n_patches, H, impl_->eps);
 
@@ -953,14 +569,12 @@ bool GlimmerVision::encode_image_bytes(const uint8_t* data, size_t size, VisionI
     out.proj_dim = impl_->mm2.n_out;
     out.emb.resize(static_cast<size_t>(n_tok) * out.proj_dim);
 
-    linear_batch(impl_->mm0, nullptr, merged.data(), h0.data(), n_tok, n_threads, use_gpu_);
-    for (float& val : h0) val = gelu_f32(val);
-    linear_batch(impl_->mm1, nullptr, h0.data(), h1.data(), n_tok, n_threads, use_gpu_);
-    for (float& val : h1) val = gelu_f32(val);
-    linear_batch(impl_->mm2, nullptr, h1.data(), out.emb.data(), n_tok, n_threads, use_gpu_);
+    linear_batch(cpu, impl_->mm0, nullptr, merged.data(), h0.data(), n_tok, use_gpu_, false, /*gelu=*/true);
+    linear_batch(cpu, impl_->mm1, nullptr, h0.data(), h1.data(), n_tok, use_gpu_, false, /*gelu=*/true);
+    linear_batch(cpu, impl_->mm2, nullptr, h1.data(), out.emb.data(), n_tok, use_gpu_);
 
     constexpr float kPerceptionEmbNormEps = 1e-5f;
-    rms_norm_inplace_no_weight(out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);
+    rms_norm_inplace_no_weight(cpu, out.emb.data(), n_tok, out.proj_dim, kPerceptionEmbNormEps);
     return true;
 }
 
