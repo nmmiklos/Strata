@@ -7,7 +7,7 @@
 //   checkpoints  the rings of the live conversation at places a prompt comes back to: the end of the last prompts, the start of the last user turns and
 //                the end of the system prompt
 //   parked       all rows of a conversation that another one displaced, for example a title request or a sub-agent. A new conversation with the same
-//                system prompt only borrows the start of a parked one, which stays
+//                system prompt only borrows the start of a parked one, which stays, but is the first to go when the host RAM is full
 // A missing copy only costs the time it would have saved, but a wrong row would be a wrong answer. So everything that decides which rows may be read is
 // in this file, without any device code, and glimmer_kv_sim_tests drives the same class with caches that know which token each of their rows belongs to.
 
@@ -198,6 +198,7 @@ struct ParkedConversation {
     std::shared_ptr<void> rows;            // rows [0, ids.size()) of the global layers, and all rings
     size_t row_bytes = 0;
     int last_prompt = 0;                   // tokens of its last prompt; the rest is a reply
+    bool borrowed = false;                 // a new conversation has taken over its start: this one has probably ended, like a sub-agent before the next one
 };
 
 inline int shared_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
@@ -288,6 +289,7 @@ public:
             r.copy = from.pos;
         }
         const bool any = r.plan.cached > 0;
+        const int reply = static_cast<int>(c.cached_prompt.size()) - last_prompt_;       // below 1: the last prompt was not read to its end
         trim_checkpoints(checkpoints, r.plan.cached >= min_gain ? r.plan.cached : 0, c.target_sw_win, c.target_swa_ring_cap);
         c.target_swa_oldest = any ? r.plan.target_oldest : 0;
         c.draft_kv_oldest = c.draft_kv_valid_from = any ? r.plan.draft_floor : 0;
@@ -297,10 +299,17 @@ public:
         prompt_len_ = last_prompt_ = static_cast<int>(ids.size());
         // a copy of an older user turn would be dropped again before the end of the prompt
         marks_ = checkpoint_marks(ids, start_id, user_id, end_id, static_cast<size_t>(std::max(0, max_checkpoints - 2)));
-        if (before > 0 && r.matched >= before / 2) {              // the same conversation; the same prompt again and a tool result say nothing
+        if (reply > 0 && r.matched < before - 1) {                // back to an earlier place
+            // Another conversation behind the same system prompt says nothing. The same one also shares the first message after it, up to the next start.
+            const int first = marks_.empty() ? r.matched : marks_.front().pos + 1;
+            const auto shared = ids.begin() + r.matched;
+            if (first < r.matched && std::find(ids.begin() + first, shared, start_id) != shared) comes_back_ = true;
+        } else if (reply > 0) {                                   // the whole last prompt is there
             const bool new_message = !marks_.empty() && marks_.back().kind == CheckpointKind::UserTurn && marks_.back().pos >= r.matched;
-            if (r.matched < before - 1) comes_back_ = true;
-            else if (new_message) comes_back_ = false;
+            const bool there = 2 * (r.matched - before) >= reply;  // and most of the reply
+            // A new message without the reply says nothing: a longer turn would have gone back to its start, this one had only one step. A tool result without
+            // it: this client never sends its reasoning back, so its prompts always go on at the end of the last one.
+            if (new_message ? there : !there && r.matched + 1 < static_cast<int>(ids.size())) comes_back_ = false;
         }
         return r;
     }
@@ -344,16 +353,17 @@ private:
     int prompt_len_ = 0;    // of the prompt that is being read; 0: rows come from calls with an explicit position, their tokens are unknown
     int last_prompt_ = 0;   // of the last prompt; what follows it in the caches is a reply
     // Do prompts come back to the start of a user turn? They do with a client that leaves out the reasoning of the turn before, or when a message is edited.
-    // With one that sends everything back every prompt goes on at the end, and the host RAM is better used for other conversations. Learned from the prompts.
+    // With one that sends everything back, or no reasoning at all, every prompt goes on at the end, and the host RAM is better used for other conversations.
+    // Learned from the prompts.
     bool comes_back_ = true;
     std::vector<CheckpointMark> marks_;
     KvCheckpoint needed_;   // while prepare() makes room: the copy it goes on from
 
     // Makes room for `need` more bytes. A checkpoint takes as much host RAM as the rows of a conversation of 40,000 tokens, so what goes first is
-    // whatever saves the least reading per byte: a checkpoint of any conversation, or the parked conversation that was not used for longest. That one may
-    // never come back, so its tokens count half. The start of a user turn counts while prompts come back to one. parked[keep] is about to be fetched and
-    // stays, and so does needed_; when both fit next to `need`, so does the result. `live`: the rings of the live conversation as they are now, which the
-    // new copy is made from.
+    // whatever saves the least reading per byte: a checkpoint of any conversation, or one parked conversation: the first one whose start was borrowed,
+    // otherwise the one that was not used for longest. That one may never come back, so its tokens count half. The start of a user turn counts while prompts
+    // come back to one. parked[keep] is about to be fetched and stays, and so does needed_; when both fit next to `need`, so does the result. `live`: the
+    // rings of the live conversation as they are now, which the new copy is made from.
     void make_room(size_t need, int& keep, const SwaRing& live) {
         while (bytes() + need > budget) {
             std::vector<KvCheckpoint>* from = nullptr;
@@ -369,7 +379,12 @@ private:
             };
             for (ParkedConversation& e : parked) look(e.checkpoints, e.target_oldest);
             look(checkpoints, live.oldest);
-            const size_t old = keep == 0 ? 1 : 0;
+            size_t old = keep == 0 ? 1 : 0;
+            for (size_t i = old; i < parked.size(); ++i) {
+                if (!parked[i].borrowed || static_cast<int>(i) == keep) continue;
+                old = i;
+                break;
+            }
             if (old < parked.size()) {
                 size_t all = parked[old].row_bytes;
                 for (const KvCheckpoint& k : parked[old].checkpoints) all += k.bytes;
@@ -463,7 +478,8 @@ private:
     template <class Cache>
     int fetch(Cache& c, int k, bool stays) {
         ParkedConversation e = parked[static_cast<size_t>(k)];
-        if (!stays) parked.erase(parked.begin() + k);
+        if (stays) parked[static_cast<size_t>(k)].borrowed = true;
+        else parked.erase(parked.begin() + k);
         c.load_kv(e.rows.get());
         c.cached_prompt = std::move(e.ids);
         c.kv_valid_end = static_cast<int>(c.cached_prompt.size());

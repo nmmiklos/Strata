@@ -175,7 +175,8 @@ struct Cache {                                      // caches for lists made by 
 static bool lists_by_hand() {
     using Kind = CheckpointKind;
     struct Copy { int64_t pos; Kind kind; size_t bytes; };
-    struct Talk { size_t tokens, bytes, copy = 0; };    // a parked conversation; copy: the bytes of its checkpoint, which is in its middle
+    // A parked conversation. copy: the bytes of its checkpoint, which is in its middle, or five tokens before its end when it stands in for the start of a turn.
+    struct Talk { size_t tokens, bytes, copy = 0; bool borrowed = false; int64_t turn = -1; };
     std::vector<int32_t> prompt = {50, 9, 52};      // the system prompt ends at 3
     prompt.resize(80, 1);
     // The prompt is read from `begin` to its end and a copy of `next` bytes is asked for there: a head with begin = 0.
@@ -196,8 +197,11 @@ static bool lists_by_hand() {
         for (const Copy& x : copies) k.checkpoints.push_back(checkpoint(x));
         for (const Talk& x : parked) {
             ParkedConversation e;
-            e.ids.resize(x.tokens); e.row_bytes = x.bytes; e.target_oldest = oldest(static_cast<int64_t>(x.tokens));
-            if (x.copy > 0) e.checkpoints.push_back(checkpoint({static_cast<int64_t>(x.tokens / 2), Kind::PromptEnd, x.copy}));
+            e.ids.resize(x.tokens); e.row_bytes = x.bytes; e.target_oldest = oldest(static_cast<int64_t>(x.tokens)); e.borrowed = x.borrowed;
+            if (x.copy > 0) {
+                e.checkpoints.push_back(checkpoint({static_cast<int64_t>(x.turn < 0 ? x.tokens / 2 : x.tokens - 5), Kind::PromptEnd, x.copy}));
+                e.checkpoints[0].turn = x.turn;
+            }
             k.parked.push_back(e);
         }
         c.target_swa_oldest = oldest(static_cast<int64_t>(prompt.size()));
@@ -216,6 +220,10 @@ static bool lists_by_hand() {
     ok = ok && is(run(170, {head}, {}, 8, 130), {head, {80, Kind::PromptEnd, 130}}) && is(run(169, {head}, {}, 8, 130), {head});     // fits exactly, one byte short
     const KvKeeper k = run(700, {head}, {{200, 220}, {190, 220}, {210, 220}}, 8, 100);        // one parked conversation has to go: the one not used for longest
     ok = ok && is(k, {head, {80, Kind::PromptEnd, 100}}) && k.parked.size() == 2 && k.parked[0].ids.size() == 190 && k.parked[1].ids.size() == 210;
+    for (const bool oldest : {false, true}) {       // ... or the first one whose start was borrowed
+        const KvKeeper b = run(700, {head}, {{200, 220, 0, oldest}, {190, 220, 0, true}, {210, 220, 0, true}}, 8, 100);
+        ok = ok && is(b, {head, {80, Kind::PromptEnd, 100}}) && b.parked.size() == 2 && b.parked[0].ids.size() == (oldest ? 190u : 200u) && b.parked[1].ids.size() == 210;
+    }
     // What goes first saves the fewest tokens per byte: the copy at 20 (20 tokens for 100 bytes), then half of the 100 tokens of the parked conversation, then the copy at 60 (60, now that
     // nothing is below it).
     const std::vector<Copy> two = {{20, Kind::PromptEnd, 100}, {60, Kind::PromptEnd, 100}};
@@ -237,9 +245,17 @@ static bool lists_by_hand() {
         const KvKeeper r = run(budget, near, {{tokens, 100}}, 8, 100);
         ok = ok && is(r, copies) && r.parked.size() == left;
     }
-    {   // user turns begin at 60, 72 and 76. At the end of the prompt the rings serve places from 71 on: the copy made there can stand in for the one at 72.
-        std::vector<int32_t> ids = prompt;
-        for (const size_t at : {60u, 72u, 76u}) {
+    // A parked conversation of 200 tokens: its rings serve the place of its copy, but not the start of its turn at 185. That copy is worth more than the one at 60
+    // of the live conversation.
+    const KvKeeper w = run(220, {{60, Kind::PromptEnd, 100}}, {{200, 20, 100, false, 185}}, 8, 100);
+    ok = ok && is(w, {last}) && w.parked.size() == 1 && w.parked[0].checkpoints.size() == 1;
+    // At the end of the prompt the rings serve places from 71 on: the copy made there can stand in for one at the first user turn from there on, or at the end of
+    // the system prompt.
+    for (const auto& [head_end, turns, first] : std::vector<std::tuple<size_t, std::vector<size_t>, int64_t>>{
+             {3, {60, 72, 76}, 72}, {3, {60, 71, 76}, 71}, {3, {60, 70, 76}, 76}, {71, {76}, 71}, {70, {76}, 76}}) {
+        std::vector<int32_t> ids(80, 1);
+        ids[head_end - 1] = 52;
+        for (const size_t at : turns) {
             ids[at] = 50;
             ids[at + 1] = 51;
         }
@@ -250,7 +266,7 @@ static bool lists_by_hand() {
         k.prepare(c, ids, false, nullptr);
         c.target_swa_oldest = 56; c.next = 10;
         k.rows_done(c, 72, 80);
-        ok = ok && k.checkpoints.size() == 1 && k.checkpoints[0].turn == 72;
+        ok = ok && k.checkpoints.size() == 1 && k.checkpoints[0].turn == first;
     }
     // the newest copy is never the one to go, whatever keep_recent says
     ok = ok && is(run(420, {{20, Kind::PromptEnd, 100}, {40, Kind::PromptEnd, 100}, {75, Kind::PromptEnd, 100}}, {}, 8, 150, 0),
@@ -295,33 +311,64 @@ static bool parking_by_hand() {
 
 // What the prompts tell about the client: does it come back to the start of a user turn?
 static bool learns_from_prompts(const Shape& s, const Policy& p) {
-    Engine e(s, p);
     const std::vector<int32_t> think(20, 4), answer = {5, 5, s.eot_id}, tool(9, 6), message = {s.start_id, s.user_id, 7, 7, s.eot_id};
     auto with = [](std::vector<int32_t> ids, std::initializer_list<const std::vector<int32_t>*> more) {
         for (const auto* m : more) ids.insert(ids.end(), m->begin(), m->end());
         return ids;
     };
-    auto ask = [&](const std::vector<int32_t>& prompt) {
+    auto ask = [&](Engine& e, const std::vector<int32_t>& prompt, int cancel_at = -1) {
         Request q;
         q.prompt = prompt;
         q.gen = with(think, {&answer});
+        q.cancel_at = cancel_at;
         e.run(q);
         return e.keeper.comes_back();
     };
     const auto a = with({s.start_id, 9, 1, 2, s.eot_id, 3, 3, s.eot_id}, {&message}), b = with({s.start_id, 8, s.eot_id, 3}, {&message});
-    bool ok = ask(a);                                                          // not known yet: better too careful
-    ok = ok && ask(with(a, {&think, &answer, &tool}));                         // a tool result says nothing
-    const auto second = with(a, {&think, &answer, &tool, &think, &answer, &message});
-    ok = ok && !ask(second);                                                   // a new message after everything that was there
-    const auto step = with(second, {&think, &answer, &tool});
-    ok = ok && !ask(step) && !ask(step);                                       // a tool result, the same prompt again
-    ok = ok && !ask(b);                                                        // another conversation
-    ok = ok && ask(with(second, {&answer, &tool, &answer, &message}));         // the first one again, parked meanwhile, without the reasoning of its last turn
-    const auto longer = with(b, {&answer, &message});
-    ok = ok && !ask(longer);                                                   // without the last reply's reasoning: that goes back to the end of a prompt, not of a turn
-    auto edited = longer;
-    edited[edited.size() - 2] = 8;
-    return ok && ask(edited) && e.errors == 0;
+    bool ok = true;
+    {
+        Engine e(s, p);
+        ok = ok && ask(e, a);                                                  // not known yet: better too careful
+        ok = ok && ask(e, with(a, {&think, &answer, &tool}));                  // a tool result after the whole reply says nothing
+        const auto second = with(a, {&think, &answer, &tool, &think, &answer, &message});
+        ok = ok && !ask(e, second);                                            // a new message after everything that was there
+        const auto step = with(second, {&think, &answer, &tool});
+        ok = ok && !ask(e, step) && !ask(e, step);                             // a tool result, the same prompt again
+        ok = ok && !ask(e, b);                                                 // another conversation
+        ok = ok && ask(e, with(second, {&answer, &tool, &answer, &message}));  // the first one again, parked meanwhile, without the reasoning of its last turn
+        const auto longer = with(b, {&think, &answer, &message});
+        ok = ok && !ask(e, longer);                                            // the other one again, with it
+        auto edited = longer;
+        edited[edited.size() - 2] = 8;
+        ok = ok && ask(e, edited) && e.errors == 0;
+    }
+    {   // The client leaves out the reasoning of the turn before, and that turn had only one step: nothing shows that a longer one would go back to its start.
+        Engine e(s, p);
+        const auto second = with(a, {&answer, &message});
+        ok = ok && ask(e, a) && ask(e, second) && ask(e, with(second, {&answer, &message}));
+        // It never sends its reasoning: a tool result without it shows that. The same prompt again does not.
+        const auto step = with(second, {&answer, &message, &answer, &tool});
+        ok = ok && !ask(e, step) && e.errors == 0;
+        Engine f(s, p);
+        ok = ok && ask(f, a) && ask(f, a) && f.errors == 0;
+    }
+    for (const int part : {10, 11}) {                                          // half of the 22 tokens of the reply that the caches hold has to be there
+        Engine e(s, p);
+        const std::vector<int32_t> some(static_cast<size_t>(part), 4);
+        ask(e, a);
+        ok = ok && ask(e, with(a, {&some, &message})) == (part == 10) && e.errors == 0;
+    }
+    {   // a new conversation behind the same long system prompt, and a prompt after one that was not read to its end, say nothing
+        Engine e(s, p);
+        std::vector<int32_t> head(60, 9), other = message;
+        head.front() = s.start_id;
+        head.back() = s.eot_id;
+        other[2] = 8;
+        const auto first = with(head, {&message}), next = with(first, {&think, &answer, &message}), more = with(next, {&think, &answer, &message, &think, &think});
+        ok = ok && ask(e, first) && !ask(e, next) && !ask(e, with(head, {&other}));
+        ok = ok && !ask(e, more, 100) && !ask(e, more) && e.errors == 0;
+    }
+    return ok;
 }
 
 // An agent with turns of eight short steps, and three long conversations in host RAM that leave no room to spare (the engine's shape and settings). `drops`: the client leaves out the
@@ -417,14 +464,52 @@ static bool same_system_prompt(const Shape& small, Policy p) {
         add(title, 890);
         ask(e, a, 100);
         ask(e, title, 20);
-        ok = ok && ask(e, b, 100).cached >= shared && e.keeper.parked.size() == 1;
+        ok = ok && ask(e, b, 100).cached >= shared && e.keeper.parked.size() == 1 && e.keeper.parked[0].borrowed;
         for (std::vector<int32_t>* ids : {&a, &b, &a}) {
             const int there = static_cast<int>(ids->size()) + 99;              // the last token of a reply is never in the caches
             ids->insert(ids->end(), 100, 5);
             add(*ids, 200);
             ok = ok && ask(e, *ids, 100).cached >= there && e.keeper.parked.size() == 1;     // the one that goes on is not parked any more, only the other one is
+            ok = ok && !e.keeper.parked[0].borrowed;       // it was used since then
         }
         ok = ok && e.errors == 0;
+    }
+    {   // One long conversation waits while another one works with sub-agents, one after the other, behind a system prompt of their own. The host RAM is too small
+        // for all of them: a sub-agent that has ended goes, not the one that waits.
+        Shape s;
+        s.user_id = 1556;
+        Policy all;
+        all.a = all.a2 = all.b = all.c = true;
+        Engine e(s, all);
+        int32_t next = 1000000;
+        auto add = [&](std::vector<int32_t>& ids, int n) {
+            while (n-- > 0) ids.push_back(next++);
+        };
+        auto start = [&](int system, int size) {
+            std::vector<int32_t> ids = {s.start_id};
+            add(ids, system);
+            ids.push_back(s.eot_id);
+            add(ids, size);
+            return ids;
+        };
+        auto goes_on = [&](std::vector<int32_t>& ids, int n) {                 // with n new tokens after its reply. Is everything before them still there?
+            const int there = static_cast<int>(ids.size()) + 99;
+            ids.insert(ids.end(), 100, 5);
+            add(ids, n);
+            return ask(e, ids, 100).cached >= there;
+        };
+        std::vector<int32_t> waits = start(9000, 84000), works = start(9000, 45000);
+        const std::vector<int32_t> system = start(5000, 0);
+        ask(e, waits, 100);
+        ask(e, works, 100);
+        for (int agent = 0; agent < 4; ++agent) {
+            std::vector<int32_t> ids = system;
+            add(ids, 17000);
+            ok = ok && ask(e, ids, 100).cached >= (agent > 0 ? static_cast<int>(system.size()) : 0);
+            for (int step = 0; step < 4; ++step) ok = ok && goes_on(ids, 3000);
+            ok = ok && goes_on(works, 500);
+        }
+        ok = ok && goes_on(waits, 200) && e.errors == 0;
     }
     p.keep.min_loss = 20;                           // it stays if the new one uses less than half of it and at least this many tokens would be lost
     for (const auto& [shared, size, stays] : std::vector<std::tuple<int, int, bool>>{{10, 29, false}, {10, 30, true}, {30, 60, false}, {30, 62, true}}) {
