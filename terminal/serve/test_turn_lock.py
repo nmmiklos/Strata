@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest import mock
 
-from serve.turn_lock import TurnLock
+from serve.turn_lock import TurnLock, _Place
 
 
 class Order(unittest.TestCase):
@@ -81,6 +81,56 @@ class Order(unittest.TestCase):
             with self.subTest(handed=Interrupted.handed), mock.patch("serve.turn_lock.threading.Lock", Interrupted):
                 self.assertRaises(KeyboardInterrupt, lock.acquire)
             self.assertEqual((lock._line, lock.locked()), ([], not Interrupted.handed))
+
+    def test_a_turn_given_back_by_an_interrupted_waiter_goes_to_the_next_one_once(self):
+        """Ctrl+C just after the turn was handed over, with one more waiter behind: that waiter gets the turn and keeps it."""
+        lock, behind = self.lock, []
+
+        class Interrupted:
+            def acquire(self, timeout=None):
+                if timeout is not None:
+                    behind.append(_Place(lock.ticket()))
+                    lock._line.append(behind[0])
+                    lock.release()                      # the holder is done: the turn is ours
+                    raise KeyboardInterrupt
+
+            def release(self):
+                pass
+        with mock.patch("serve.turn_lock.threading.Lock", Interrupted):
+            self.assertRaises(KeyboardInterrupt, lock.acquire)
+        self.assertEqual((lock._line, lock.locked(), behind[0].mine), ([], True, True))
+        lock.release()                                  # the waiter behind is done
+        self.assertFalse(lock.locked())
+
+    def test_a_turn_given_while_an_interrupted_waiter_leaves_the_line(self):
+        """Ctrl+C in the wait, and release() hands the turn over just before the clean-up takes the waiter out of the line."""
+        lock, mutex = self.lock, self.lock._mutex
+
+        class Handing:
+            taken = 0
+
+            def __enter__(self):
+                self.taken += 1
+                if self.taken == 2:                     # first to stand in the line, then to leave it
+                    lock._mutex = mutex
+                    lock.release()
+                return mutex.__enter__()
+
+            def __exit__(self, *exc):
+                return mutex.__exit__(*exc)
+
+        class Interrupted:
+            def acquire(self, timeout=None):
+                if timeout is not None:
+                    raise KeyboardInterrupt
+
+            def release(self):
+                pass
+        lock._mutex = Handing()
+        with mock.patch("serve.turn_lock.threading.Lock", Interrupted):
+            self.assertRaises(KeyboardInterrupt, lock.acquire)
+        self.assertEqual((lock._line, lock.locked()), ([], False))
+        self.assertTrue(lock.acquire(blocking=False))
 
     def test_a_turn_given_just_after_a_timeout_is_kept(self):
         """release() hands the turn over between the end of the wait and the moment the waiter leaves the line."""

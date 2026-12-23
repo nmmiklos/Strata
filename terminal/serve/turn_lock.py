@@ -21,7 +21,8 @@ class _Place:
 
 class TurnLock:
     """threading.Lock's methods, in order of arrival.  ticket() draws a place in the line; acquire(ticket=...) waits at that place, also when it is called again
-    after a timeout.  Between two waits the turn passes a ticket by: a client that does not read its keep-alives must not hold up the others."""
+    after a timeout.  Between two waits the turn passes a ticket by: a client that does not read its keep-alives must not hold up the others.
+    Ctrl+C in acquire() loses no turn.  A second one within microseconds, in the clean-up after the first, still can."""
 
     def __init__(self):
         self._mutex, self._held, self._line, self._numbers = threading.Lock(), False, [], itertools.count()
@@ -60,8 +61,9 @@ class TurnLock:
             if not self._held:
                 raise RuntimeError("release unlocked lock")
             if self._line:
-                place = self._line.pop(0)
+                place = self._line[0]           # Python looks for signals after calls: none between taking the waiter out and waking it
                 place.mine = True
+                del self._line[0]
                 place.gate.release()
             else:
                 self._held = False
