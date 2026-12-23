@@ -86,6 +86,7 @@ struct GlimmerEngineOptions {
     std::string image_cache_dir;
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
+    int kv_host_mib = -1;                   // Host RAM for parked conversations and ring copies, MiB; 0 = off, -1 = engine default
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
 };
 
@@ -159,8 +160,9 @@ public:
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err,
                                  const std::function<bool(int done, int total)>& on_chunk = nullptr);
 
-    // Compute the safe reusable prefix length against the currently cached solo KV sequence
-    // (including SWA and DFlash-2 ring bounds). Does not modify KV state.
+    // How many tokens of a new solo prompt are in the KV caches (SWA and DFlash-2 ring bounds included). Call it once per request, right before the
+    // rest of the prompt is read: with --kv-host-mib the engine may copy an older state of the rings or a parked conversation back to the GPU, and
+    // park the live conversation when this prompt displaces it.
     int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                             const std::function<int(int)>& clamp_fn = nullptr) const;
 

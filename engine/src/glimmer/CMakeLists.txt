@@ -492,9 +492,17 @@ if(STRATA_BUILD_TESTS)
   set_target_properties(glimmer_selector_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
+  add_executable(glimmer_kv_sim_tests
+    tests/glimmer_kv_sim_tests.cpp
+  )
+  target_include_directories(glimmer_kv_sim_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_kv_sim_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
   add_test(NAME glimmer_selector_tests COMMAND glimmer_selector_tests)
+  add_test(NAME glimmer_kv_sim_tests COMMAND glimmer_kv_sim_tests)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)

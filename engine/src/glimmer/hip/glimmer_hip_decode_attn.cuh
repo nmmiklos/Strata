@@ -16,7 +16,7 @@
 //   k_gqa_split_wmma_w1<Fmt>  one wave = one row, no group memory             grid (n_kv, T, splits),            32 threads
 //   k_gqa_split_wmma_wn<Fmt>  8 waves = 8 rows share each dequantised tile    grid (n_kv, ceil(T / 8), splits), 256 threads
 //
-// A ring has to hold at least one tile of 16 keys; the caller checks kv_cap.
+// A ring has to hold at least one tile of 16 keys; the caller checks that with split_keys_fit().
 //
 // Matrix layout (RDNA4 ISA guide, 7.12.2): A(M x K): lane l16 = m.  B(K x N): lane l16 = n.  D(M x N): lane l16 = n, element j = m - 8*hi.
 // A and B use the same K permutation, so "slot (hi, j) holds k = 8*hi + j" is valid for every product that is summed over k.

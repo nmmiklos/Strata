@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -760,6 +761,213 @@ static void test_short_draft_ring() {
     }
 }
 
+// Ring checkpoints and parked conversations, same numbers.
+static KvCheckpoint checkpoint(int64_t pos, CheckpointKind kind = CheckpointKind::PromptEnd, bool with_draft = true) {
+    KvCheckpoint c;
+    c.pos = pos;
+    c.target_oldest = std::max<int64_t>(0, pos - 3072);
+    c.draft_floor = with_draft ? std::max<int64_t>(0, pos - 2080) : pos;
+    c.kind = kind;
+    c.rings = std::make_shared<int>(static_cast<int>(pos));
+    return c;
+}
+
+static void test_kv_retention() {
+    const int win = 2048, cap = 3072;
+
+    // Case 17: ring arithmetic - never wrapped, wrapped by one row, exact limit, prefix shorter than the window, linear cache
+    {
+        CHECK_TRUE(swa_can_resume({win, cap, 0}, 1), "case17 a ring that never wrapped serves every position");
+        CHECK_TRUE(!swa_can_resume({win, cap, 1}, 1), "case17 one lost row: a short prefix needs row 0");
+        CHECK_TRUE(!swa_can_resume({win, cap, 1}, 2047), "case17 position 2047 still needs row 0");
+        CHECK_TRUE(swa_can_resume({win, cap, 1}, 2048), "case17 position 2048 needs rows from 1 on");
+        const int64_t end = 50000, oldest = end - cap;
+        CHECK_TRUE(swa_can_resume({win, cap, oldest}, end - 1025), "case17 exact limit: one chunk and one token back");
+        CHECK_TRUE(!swa_can_resume({win, cap, oldest}, end - 1026), "case17 one row beyond the limit");
+        CHECK_TRUE(swa_can_resume({win, 0, 999999}, 5), "case17 a linear cache has no limit");
+        // the same rule as the check in use today
+        for (int64_t pos = end - 1030; pos <= end; ++pos)
+            CHECK_EQ(swa_can_resume({win, cap, oldest}, pos),
+                     validate_prefix_reuse(static_cast<int>(pos), 60000, win, cap, oldest, false, 0, 16, 0, 0) == pos,
+                     "case17 agrees with validate_prefix_reuse");
+        std::printf("[PASS] Case 17: ring limits\n");
+    }
+
+    // Case 18: choosing where to go on
+    {
+        const SwaRing live{win, cap, 83400 - cap}; // the live list ends at about 83,400
+        std::vector<KvCheckpoint> cps = {checkpoint(8503, CheckpointKind::Head, false), checkpoint(60716, CheckpointKind::UserTurn, false),
+                                         checkpoint(77226)};
+        ResumePlan r = plan_resume(83000, live, 81400, cps, nullptr);
+        CHECK_EQ(r.source, kResumeLive, "case18 short rewind: live rings");
+        CHECK_EQ(r.cached, 83000, "case18 short rewind keeps everything shared");
+        CHECK_EQ(r.draft_floor, 81400, "case18 the drafter's floor stays");
+        r = plan_resume(77225, live, 81400, cps, nullptr);
+        CHECK_EQ(r.source, 2, "case18 rewind beyond the ring: the prompt-end copy");
+        CHECK_EQ(r.cached, 77225, "case18 a copy also serves positions before its own");
+        CHECK_EQ(r.target_oldest, 77226 - 3072, "case18 ring state comes from the copy");
+        CHECK_EQ(r.draft_floor, 77226 - 2080, "case18 drafter state comes from the copy");
+        r = plan_resume(76201, live, 81400, cps, nullptr);
+        CHECK_EQ(r.cached, 76201, "case18 last position the copy serves");
+        r = plan_resume(76200, live, 81400, cps, nullptr);
+        CHECK_EQ(r.cached, 60716, "case18 one further back: the copy below");
+        CHECK_EQ(r.draft_floor, 60716, "case18 that copy holds no drafter rows");
+        r = plan_resume(5000, live, 81400, cps, nullptr);
+        CHECK_EQ(r.source, kResumeCold, "case18 below every copy: start over");
+        CHECK_EQ(r.cached, 0, "case18 cold start keeps nothing");
+        CHECK_EQ(plan_resume(0, live, 0, cps, nullptr).source, kResumeCold, "case18 nothing shared");
+        CHECK_EQ(plan_resume(83400, live, 81400, {checkpoint(83400)}, nullptr).source, kResumeLive, "case18 the live rings win a tie");
+        {
+            KvCheckpoint without = checkpoint(6217, CheckpointKind::UserTurn, false), with = checkpoint(6218);
+            const SwaRing far{live.window, live.cap, 6218 + 1200 - live.cap};
+            CHECK_EQ(plan_resume(6217, far, 0, {without, with}, nullptr).source, 1, "case18 a tie between two copies: the one with the drafter's rows");
+            CHECK_EQ(plan_resume(6217, far, 0, {with, without}, nullptr).source, 0, "case18 in either order");
+        }
+        CHECK_EQ(plan_resume(255, live, 0, {checkpoint(1024)}, nullptr, 256).cached, 0, "case18 a copy that saves too little is not worth loading");
+        CHECK_EQ(plan_resume(256, live, 0, {checkpoint(1024)}, nullptr, 256).cached, 256, "case18 a copy that saves enough");
+        CHECK_EQ(plan_resume(5300, live, 0, {checkpoint(5000), checkpoint(5300)}, nullptr, 256).cached, 5300,
+                 "case18 the best of two copies, however close they are");
+        std::printf("[PASS] Case 18: resume planning\n");
+    }
+
+    // Case 19: an image span moves the resume point back, and the ring is checked after that
+    {
+        const uint64_t img = 0x214ec08cf4176983ULL;
+        auto ids = make_tokens(10000);
+        ids.push_back(kGlimmerImgStartId); ids.push_back(kGlimmerPatchId); ids.push_back(kGlimmerImgEndId);
+        const auto tail = make_tokens(300, 60000);
+        ids.insert(ids.end(), tail.begin(), tail.end());
+        const MultimodalPlan plan = build_multimodal_plan(ids, {img}, {900}, MockGlimmerEngine::kVocab, 0);
+        auto clamp = [&](int m) { return clamp_multimodal_prefix_reuse(plan, m); };
+        const int first = 10001;                                       // the image's first row
+        const SwaRing live{win, cap, 10800 + 1025 - cap};              // serves 10,800 and later
+        ResumePlan r = plan_resume(10850, live, 0, {}, clamp);
+        CHECK_EQ(r.cached, 0, "case19 the clamped position is no longer in the live ring");
+        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::Spaced, false), checkpoint(10240, CheckpointKind::Spaced, false)}, clamp);
+        CHECK_EQ(r.source, 1, "case19 a copy made inside the image");
+        CHECK_EQ(r.cached, first, "case19 serves the image's first row");
+        CHECK_EQ(r.draft_floor, first, "case19 the floor follows the clamp");
+        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::Spaced, false)}, clamp);
+        CHECK_EQ(r.cached, 9216, "case19 a copy before the image is used as it is");
+        std::printf("[PASS] Case 19: multimodal clamp before the ring check\n");
+    }
+
+    // Case 20: copies follow the token list
+    {
+        std::vector<KvCheckpoint> cps = {checkpoint(8503, CheckpointKind::Head), checkpoint(60716, CheckpointKind::UserTurn), checkpoint(77226)};
+        const std::shared_ptr<void> last = cps[2].rings;
+        trim_checkpoints(cps, 80000, win, cap);
+        CHECK_EQ(cps.size(), size_t(3), "case20 an append drops nothing");
+        trim_checkpoints(cps, 76900, win, cap);
+        CHECK_EQ(cps.size(), size_t(3), "case20 cut back");
+        CHECK_EQ(cps[2].pos, 76900, "case20 the copy now ends where the lists part");
+        CHECK_EQ(plan_resume(77000, {win, cap, 90000 - cap}, 0, cps, nullptr).cached, 76900, "case20 and serves no row of the old branch");
+        trim_checkpoints(cps, 70000, win, cap);
+        CHECK_EQ(cps.size(), size_t(2), "case20 a copy older than its own ring allows is dropped");
+        CHECK_EQ(last.use_count(), 1L, "case20 its memory is free");
+        trim_checkpoints(cps, 0, win, cap);
+        CHECK_TRUE(cps.empty(), "case20 nothing shared: nothing kept");
+        cps = {checkpoint(5000), checkpoint(5001)};
+        trim_checkpoints(cps, 4999, win, cap);
+        CHECK_EQ(cps.size(), size_t(1), "case20 two copies of one place become one");
+        CHECK_EQ(cps[0].target_oldest, 5000 - 3072, "case20 the one that reaches further back stays");
+        std::printf("[PASS] Case 20: copies follow the token list\n");
+    }
+
+    // Case 21: where copies are made, and which one is given up
+    {
+        const int32_t start = 200022, user = 1556, eot = 200008;
+        std::vector<int32_t> ids = {start, 15651, 1, 2, eot, start, user, 3, eot, start, 140680, 4, eot, start, user, 5, eot, start};
+        const auto marks = checkpoint_marks(ids, start, user, eot);
+        CHECK_EQ(marks.size(), size_t(2), "case21 head and the second user turn (the first one starts at the head's end)");
+        CHECK_EQ(marks[0].pos, 5, "case21 head end");
+        CHECK_TRUE(marks[0].kind == CheckpointKind::Head, "case21 head kind");
+        CHECK_EQ(marks[1].pos, 13, "case21 second user turn");
+        CHECK_TRUE(checkpoint_marks({start, user}, start, user, eot).empty(), "case21 no complete message: no mark");
+        {
+            std::vector<int32_t> chat = {start, 7, eot};
+            for (int i = 0; i < 5; ++i) chat.insert(chat.end(), {start, user, 8, eot, start, 9, 8, eot});
+            const auto all = checkpoint_marks(chat, start, user, eot), last = checkpoint_marks(chat, start, user, eot, 2);
+            CHECK_EQ(all.size(), size_t(5), "case21 head and four later user turns");
+            CHECK_TRUE(last.size() == 3 && last[0].pos == all[0].pos && last[1].pos == all[3].pos && last[2].pos == all[4].pos,
+                       "case21 only the head and the last two user turns");
+        }
+
+        CheckpointKind k{};
+        const std::vector<CheckpointMark> m = {{8475, CheckpointKind::Head}, {60703, CheckpointKind::UserTurn}};
+        CHECK_TRUE(!want_checkpoint(0, 1024, 77226, 0, 8192, m, k), "case21 an ordinary chunk");
+        CHECK_TRUE(want_checkpoint(7168, 8192, 77226, 0, 8192, m, k) && k == CheckpointKind::Spaced, "case21 spacing");
+        CHECK_TRUE(want_checkpoint(8192, 9216, 77226, 8192, 8192, m, k) && k == CheckpointKind::Head, "case21 the chunk with the head's end");
+        CHECK_TRUE(want_checkpoint(60416, 61440, 77226, 57344, 8192, m, k) && k == CheckpointKind::UserTurn, "case21 the chunk with a user turn");
+        CHECK_TRUE(want_checkpoint(76800, 77226, 77226, 73728, 8192, m, k) && k == CheckpointKind::PromptEnd, "case21 the last chunk");
+        CHECK_TRUE(want_checkpoint(60416, 60720, 60720, 57344, 8192, m, k) && k == CheckpointKind::UserTurn, "case21 a user turn in the last chunk");
+        CHECK_TRUE(!want_checkpoint(60416, 61440, 61727, 57344, 0, m, k, 1024), "case21 the copy at the end of the prompt serves this user turn");
+        CHECK_TRUE(want_checkpoint(61440, 61727, 61727, 57344, 0, m, k, 1024) && k == CheckpointKind::UserTurn, "case21 and is kept as one");
+        CHECK_TRUE(want_checkpoint(60416, 61440, 61728, 57344, 0, m, k, 1024) && k == CheckpointKind::UserTurn, "case21 one token further away it needs its own");
+
+        std::vector<KvCheckpoint> cps = {checkpoint(8503, CheckpointKind::Head), checkpoint(22000), checkpoint(22700), checkpoint(60716, CheckpointKind::UserTurn),
+                                         checkpoint(60900), checkpoint(77226), checkpoint(77900)};
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), 4, "case21 smallest gap goes first");
+        cps.erase(cps.begin() + 4);
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), 2, "case21 then the next smallest");
+        cps.erase(cps.begin() + 2);
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), 1, "case21 the user turn stays");
+        cps.erase(cps.begin() + 1);
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), -1, "case21 only protected ones left");
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 0), 1, "case21 unless user turns are not protected");
+        CHECK_EQ(checkpoint_to_drop({}, 2, 1), -1, "case21 empty list");
+        std::printf("[PASS] Case 21: placing and dropping copies\n");
+    }
+
+    // Case 22: parked conversations
+    {
+        auto parked = [](std::vector<int32_t> ids, uint64_t last_use, size_t bytes) {
+            ParkedConversation c;
+            c.target_oldest = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - 3072);
+            c.draft_floor = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - 2080);
+            c.ids = std::move(ids);
+            c.last_use = last_use;
+            c.bytes = bytes;
+            return c;
+        };
+        std::vector<ParkedConversation> list = {parked(make_tokens(20000), 5, 300), parked(make_tokens(9000, 70000), 9, 200)};
+        auto prompt = make_tokens(20500);
+        CHECK_EQ(choose_parked(prompt, 0, list, win, cap, 256, nullptr), 0, "case22 the conversation this prompt continues");
+        CHECK_EQ(choose_parked(prompt, 19900, list, win, cap, 256, nullptr), -1, "case22 not worth a copy for 100 tokens");
+        CHECK_EQ(choose_parked(make_tokens(500, 90000), 0, list, win, cap, 256, nullptr), -1, "case22 an unrelated prompt");
+        auto edited = std::vector<int32_t>(prompt.begin(), prompt.begin() + 12000);
+        edited.push_back(1);
+        CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr), -1, "case22 a rewind its rings cannot serve");
+        list[0].checkpoints = {checkpoint(11500)};
+        CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr), 0, "case22 its own checkpoint can");
+
+        bool fits = false;
+        CHECK_TRUE(parked_to_evict(list, 400, 1000, -1, fits).empty() && fits, "case22 room for one more");
+        auto out = parked_to_evict(list, 700, 1000, -1, fits);
+        CHECK_TRUE(fits && out.size() == 1 && out[0] == 0, "case22 the least recently used goes first");
+        out = parked_to_evict(list, 700, 1000, 0, fits);
+        CHECK_TRUE(fits && out.size() == 1 && out[0] == 1, "case22 never the one about to come back");
+        out = parked_to_evict(list, 800, 1000, 0, fits);
+        CHECK_TRUE(!fits && out.empty(), "case22 too large: nothing is given up for it");
+
+        CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76999, 1024), "case22 the same prompt again: the discarded reply is not kept");
+        CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76900, 1024), "case22 the last message edited");
+        CHECK_TRUE(worth_parking(77000 + 3000, 77000, 60000, 1024), "case22 a branch far back");
+        CHECK_TRUE(worth_parking(77000 + 100, 77000, 44, 1024), "case22 another conversation");
+        CHECK_TRUE(worth_parking(800 + 3000, 800, 44, 1024) && !worth_parking(800 + 100, 800, 44, 1024), "case22 a short prompt counts with its reply");
+        std::printf("[PASS] Case 22: parked conversations\n");
+    }
+}
+
+static void test_split_keys_fit() {
+    CHECK_TRUE(split_keys_fit(1, 512, 0) && split_keys_fit(512, 512, 0), "case23 a linear cache takes every width");
+    CHECK_TRUE(!split_keys_fit(0, 512, 0) && !split_keys_fit(513, 512, 0) && !split_keys_fit(17, 16, 0), "case23 widths outside the limit");
+    CHECK_TRUE(split_keys_fit(1, 512, 3072) && split_keys_fit(1, 512, 16), "case23 rings that hold a block of 16 keys");
+    // cap 4, one query at position 15: keys 0..15 would wrap three times, the kernel subtracts the capacity once
+    CHECK_TRUE(!split_keys_fit(1, 512, 4) && !split_keys_fit(3, 512, 15), "case23 rings that do not");
+    std::printf("[PASS] Case 23: which passes may split their keys\n");
+}
+
 } // namespace
 
 int main() {
@@ -767,6 +975,8 @@ int main() {
         test_ids_and_helpers();
         test_matrix_15_cases();
         test_short_draft_ring();
+        test_kv_retention();
+        test_split_keys_fit();
         std::printf("[glimmer_protocol_tests] ALL 15+ MULTIMODAL PREFIX CACHE TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {
