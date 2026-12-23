@@ -10,6 +10,15 @@ import itertools
 import threading
 
 
+class _Place:
+    """One waiter in the line.  `mine`: release() gave it the turn."""
+    __slots__ = ("number", "gate", "mine")
+
+    def __init__(self, number: int):
+        self.number, self.gate, self.mine = number, threading.Lock(), False
+        self.gate.acquire()
+
+
 class TurnLock:
     """threading.Lock's methods, in order of arrival.  ticket() draws a place in the line; acquire(ticket=...) waits at that place, also when it is called again
     after a timeout.  Between two waits the turn passes a ticket by: a client that does not read its keep-alives must not hold up the others."""
@@ -27,32 +36,31 @@ class TurnLock:
                 return True
             if not blocking:
                 return False
-            place = (self.ticket() if ticket is None else ticket, threading.Lock())
-            place[1].acquire()
-            bisect.insort(self._line, place, key=lambda p: p[0])
+            place = _Place(self.ticket() if ticket is None else ticket)
+            bisect.insort(self._line, place, key=lambda p: p.number)
         try:
-            if place[1].acquire(timeout=timeout):
-                return True
+            if not place.gate.acquire(timeout=timeout):
+                self._leave(place)
+            return place.mine                   # also when release() gave it the turn just after the wait had ended
         except BaseException:                   # Ctrl+C in the main thread: the turn must not go to a waiter that is gone
-            if not self._leave(place):
+            self._leave(place)
+            if place.mine:
                 self.release()
             raise
-        return not self._leave(place)
 
-    def _leave(self, place) -> bool:
-        """False: release() gave this place the turn just before the wait ended."""
+    def _leave(self, place: _Place) -> None:
         with self._mutex:
             if place in self._line:
                 self._line.remove(place)
-                return True
-            return False
 
     def release(self) -> None:
         with self._mutex:
             if not self._held:
                 raise RuntimeError("release unlocked lock")
             if self._line:
-                self._line.pop(0)[1].release()
+                place = self._line.pop(0)
+                place.mine = True
+                place.gate.release()
             else:
                 self._held = False
 

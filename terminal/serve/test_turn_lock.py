@@ -82,6 +82,28 @@ class Order(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt, lock.acquire)
             self.assertEqual((lock._line, lock.locked()), ([], not Interrupted.handed))
 
+    def test_an_interrupt_after_a_timeout_gives_the_turn_back(self):
+        """Ctrl+C while the thread takes itself out of the line, just after the turn was handed to it."""
+        lock, mutex = self.lock, self.lock._mutex
+
+        class Interrupted:
+            taken = 0
+
+            def __enter__(self):
+                self.taken += 1
+                if self.taken == 2:                     # first to stand in the line, then to leave it
+                    lock._mutex = mutex
+                    lock.release()
+                    raise KeyboardInterrupt
+                return mutex.__enter__()
+
+            def __exit__(self, *exc):
+                return mutex.__exit__(*exc)
+        lock._mutex = Interrupted()
+        self.assertRaises(KeyboardInterrupt, lock.acquire, timeout=0)
+        self.assertEqual((lock._line, lock.locked()), ([], False))
+        self.assertTrue(lock.acquire(blocking=False))
+
     def test_many_threads_with_timeouts(self):
         """One holder at a time, and no turn is lost when it is handed over just as a wait ends."""
         self.lock.release()

@@ -273,5 +273,47 @@ class SingleSlot(unittest.TestCase):
         self.assertEqual(self.begin("--batch", "1", exe="strata").batch, 1)
 
 
+class LeavingTheLine(unittest.TestCase):
+    """A client that leaves while its request waits for the turn outside generate(): for a picture, or for an engine that has to be started."""
+
+    def setUp(self):
+        self.svc = server.Service.__new__(server.Service)
+        self.svc.fifo = server.TurnLock()
+
+    def waiter(self, enter):
+        """Runs `with enter(cancel)` in a thread while the turn is taken; returns its cancel event, the thread and what happened."""
+        cancel, seen = threading.Event(), []
+
+        def wait():
+            try:
+                with enter(cancel):
+                    seen.append("ran")
+            except (server.ClientGone, server.QueueCancelled) as e:
+                seen.append(type(e).__name__)
+        t = threading.Thread(target=wait, daemon=True)
+        t.start()
+        end = time.monotonic() + 5
+        while not self.svc.fifo._line and time.monotonic() < end:
+            time.sleep(0.001)
+        return cancel, t, seen
+
+    def test_it_does_not_run_when_the_turn_comes_right_after(self):
+        for enter, error in ((self.svc._turn, "ClientGone"), (lambda c: self.svc._inference_fifo(None, c), "QueueCancelled")):
+            with self.subTest(error=error):
+                self.svc.fifo.acquire()
+                cancel, t, seen = self.waiter(enter)
+                cancel.set()
+                self.svc.fifo.release()
+                t.join(5)
+                self.assertEqual((seen, self.svc.fifo.locked()), ([error], False))
+
+    def test_it_leaves_while_the_turn_is_taken(self):
+        with self.svc.fifo:
+            cancel, t, seen = self.waiter(lambda c: self.svc._inference_fifo(None, c))
+            cancel.set()
+            t.join(5)
+            self.assertEqual((seen, self.svc.fifo._line), (["QueueCancelled"], []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5459,7 +5459,7 @@ class Service:
 
     @contextlib.contextmanager
     def _inference_fifo(self, deadline: float | None, cancel: threading.Event | None = None):
-        if deadline is None:
+        if deadline is None and cancel is None:
             with self.fifo:
                 yield
             return
@@ -5467,7 +5467,7 @@ class Service:
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
-            left = deadline - time.monotonic()
+            left = 0.1 if deadline is None else deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
             if self.fifo.acquire(timeout=min(0.1, left), ticket=place):
@@ -5475,7 +5475,7 @@ class Service:
         try:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
             yield
         finally:
@@ -6767,6 +6767,8 @@ class Service:
                 if cancel.is_set():
                     raise ClientGone()
         try:
+            if cancel is not None and cancel.is_set():  # it left just before the turn came
+                raise ClientGone()
             yield
         finally:
             self.fifo.release()

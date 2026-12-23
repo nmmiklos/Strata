@@ -650,7 +650,7 @@ def _tag_table(tags: dict[str, str] | _TagTable) -> _TagTable:
     if isinstance(tags, _TagTable):
         return tags
     t = _TAG_TABLES.get(id(tags))
-    if t is None or t.tags != tags:
+    if t is None or t.tags != tags or list(t.tags) != list(tags):       # (the order decides which of two overlapping tags is replaced)
         if len(_TAG_TABLES) > 16:
             _TAG_TABLES.clear()
         t = _TAG_TABLES[id(tags)] = _TagTable(tags)

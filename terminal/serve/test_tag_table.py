@@ -65,6 +65,12 @@ class TagTable(unittest.TestCase):
         messages = [{"role": r, "content": "<a><c>"} for r in ("user", "tool", "assistant")]
         self.assertEqual([m["content"] for m in fe.mark_think_literals(messages, None, tags)[0]], ["<a>\U000F0E10"] * 3)
 
+    def test_a_table_in_another_order_is_read_again(self):
+        tags = {"ab": "\U000F0E10", "abc": "\U000F0E11"}
+        self.assertEqual(fe._mark("abc", tags), "\U000F0E10c")
+        tags["ab"] = tags.pop("ab")
+        self.assertEqual(fe._mark("abc", tags), "\U000F0E11")
+
     def test_a_tag_that_holds_a_mark(self):
         tags = fe.literal_tags(["abc", "\U000F0E10x"])
         self.assertEqual(fe._mark("abcx", tags), naive_mark("abcx", tags))
