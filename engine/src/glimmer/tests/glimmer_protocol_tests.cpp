@@ -905,6 +905,8 @@ static void test_kv_retention() {
         CHECK_TRUE(want_checkpoint(8192, 9216, 77226, 0, m, k) && k == CheckpointKind::Head, "case21 the chunk with the head's end");
         CHECK_TRUE(want_checkpoint(60416, 61440, 77226, 0, m, k) && k == CheckpointKind::UserTurn, "case21 the chunk with a user turn");
         CHECK_TRUE(want_checkpoint(76800, 77226, 77226, 0, m, k) && k == CheckpointKind::PromptEnd, "case21 the last chunk");
+        CHECK_TRUE(want_checkpoint(7451, 8475, 77226, 0, m, k) && k == CheckpointKind::Head, "case21 a mark at the end of a chunk belongs to it");
+        CHECK_TRUE(!want_checkpoint(8475, 9499, 77226, 0, m, k), "case21 and not to the chunk that starts there");
         CHECK_TRUE(want_checkpoint(60416, 60720, 60720, 0, m, k) && k == CheckpointKind::UserTurn, "case21 a user turn in the last chunk");
         CHECK_TRUE(!want_checkpoint(60416, 61440, 61727, 1024, m, k), "case21 the copy at the end of the prompt serves this user turn");
         CHECK_TRUE(want_checkpoint(61440, 61727, 61727, 1024, m, k) && k == CheckpointKind::UserTurn, "case21 and is kept as one");
@@ -945,6 +947,8 @@ static void test_kv_retention() {
         CHECK_EQ(choose_parked(prompt, 0, list, win, cap, 256, nullptr), 0, "case22 the conversation this prompt continues");
         CHECK_EQ(choose_parked(prompt, 19900, list, win, cap, 256, nullptr), -1, "case22 not worth a copy for 100 tokens");
         CHECK_EQ(choose_parked(make_tokens(500, 90000), 0, list, win, cap, 256, nullptr), -1, "case22 an unrelated prompt");
+        const std::vector<int32_t> whole = list[0].ids;
+        CHECK_EQ(choose_parked(whole, static_cast<int>(whole.size()) - 1, list, win, cap, 1, nullptr), -1, "case22 the last token is read in any case: no gain");
         auto edited = std::vector<int32_t>(prompt.begin(), prompt.begin() + 12000);
         edited.push_back(1);
         CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr), -1, "case22 a rewind its rings cannot serve");

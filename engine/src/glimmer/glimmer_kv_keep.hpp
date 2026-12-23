@@ -323,12 +323,13 @@ private:
     template <class Cache>
     void take(Cache& c, int pos, CheckpointKind kind, bool with_draft) {
         if (pos < min_gain) return;
-        while (!checkpoints.empty() && checkpoints.back().pos >= pos) {  // the same place again: the new copy replaces it
-            kind = std::max(kind, checkpoints.back().kind);
-            checkpoints.pop_back();
+        std::vector<KvCheckpoint> kept = checkpoints;     // what stays next to the new copy; nothing is given up for one that does not fit
+        while (!kept.empty() && kept.back().pos >= pos) {  // the same place again: the new copy replaces it
+            kind = std::max(kind, kept.back().kind);
+            kept.pop_back();
         }
         if (kind == CheckpointKind::Head) {      // the one below it was the head of the conversation before, cut back to what both share
-            for (KvCheckpoint& k : checkpoints) k.kind = CheckpointKind::PromptEnd;
+            for (KvCheckpoint& k : kept) k.kind = CheckpointKind::PromptEnd;
         }
         KvCheckpoint n;
         n.pos = pos;
@@ -336,26 +337,27 @@ private:
         n.target_oldest = c.target_swa_oldest;
         n.draft_floor = with_draft ? std::max(c.draft_kv_oldest, c.draft_kv_valid_from) : pos;
         n.bytes = c.kv_range_bytes(pos, false, with_draft);
-        checkpoints.push_back(n);                // first make room among the copies of this conversation ...
+        kept.push_back(n);                       // first make room among the copies of this conversation ...
         auto live = [&] {
             size_t b = 0;
-            for (const KvCheckpoint& k : checkpoints) b += k.bytes;
+            for (const KvCheckpoint& k : kept) b += k.bytes;
             return b;
         };
         int recent = keep_recent, turns = keep_turns;
-        while (static_cast<int>(checkpoints.size()) > max_checkpoints || live() > budget) {
-            const int d = checkpoint_to_drop(checkpoints, recent, turns);
-            if (d >= 0) checkpoints.erase(checkpoints.begin() + d);
+        while (static_cast<int>(kept.size()) > max_checkpoints || live() > budget) {
+            const int d = checkpoint_to_drop(kept, recent, turns);
+            if (d >= 0) kept.erase(kept.begin() + d);
             else if (recent > 1) --recent;       // a small budget: the newest copy is worth more than the older ones
             else if (turns > 0) --turns;
             else break;
         }
-        const bool fits = live() <= budget;
-        checkpoints.pop_back();
-        if (!fits) return;                       // ... then among the parked ones, but not for a copy that would not fit without them either
-        while (!parked.empty() && bytes() + n.bytes > budget) {
+        if (live() > budget) return;
+        kept.pop_back();
+        checkpoints.swap(kept);
+        while (!parked.empty() && bytes() + n.bytes > budget) {     // ... then among the parked ones
             parked.erase(std::min_element(parked.begin(), parked.end(), [](const auto& a, const auto& b) { return a.last_use < b.last_use; }));
         }
+        kept.clear();                            // gives the host RAM of the copies above back before the new one is made
         n.rings = c.save_kv(pos, false, with_draft);
         if (n.rings) checkpoints.push_back(std::move(n));
     }

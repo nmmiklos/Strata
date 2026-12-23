@@ -58,7 +58,13 @@ struct Outcome {
 struct Cell { int64_t pos = -1; uint64_t hash = 0; };
 constexpr uint64_t kJunk = 0xBADull;               // a row of a rejected draft, or of the drafter's own guess
 
-struct Copy { std::vector<Cell> target, draft; std::vector<uint64_t> global; size_t bytes = 0; }; // draft or global empty: not copied
+struct Copy {
+    std::vector<Cell> target, draft;                // draft or global empty: not copied
+    std::vector<uint64_t> global;
+    size_t bytes = 0;
+    std::shared_ptr<size_t> all;                    // host RAM of all copies that exist
+    ~Copy() { if (all) *all -= bytes; }
+};
 
 class Engine {
 public:
@@ -92,10 +98,14 @@ public:
     std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
         if (p.no_ram_every > 0 && ++saves_ % p.no_ram_every == 0) return nullptr;
         auto c = std::make_shared<Copy>();
+        c->bytes = kv_range_bytes(rows, global, draft);
+        c->all = all_copies_;
+        *all_copies_ += c->bytes;
+        if (*all_copies_ > keeper.budget) fail("more host RAM than the budget while a copy is made");
+        copied_out_ += c->bytes;
         c->target = target_;
         if (draft && s.dflash) c->draft = draft_;
         if (global) c->global.assign(global_.begin(), global_.begin() + static_cast<std::ptrdiff_t>(rows));
-        copied_out_ += c->bytes = kv_range_bytes(rows, global, draft);
         return c;
     }
     void load_kv(const void* copy) {
@@ -135,9 +145,9 @@ public:
         o.source = plan.source;
         o.cached = plan.cached;
         o.read = n - plan.cached;
-        target_swa_oldest = plan.cached > 0 ? plan.target_oldest : 0;
-        kv_valid_end = plan.cached;
-        kv_corrupted = false;
+        if (plan.cached == 0) kv_corrupted = false;                          // as in generate(): nothing old is read
+        if (kv_corrupted || kv_valid_end != plan.cached) fail("the caches are not marked as valid up to row " + std::to_string(plan.cached));
+        if (o.parked_out && !o.parked_in && plan.cached >= o.held) fail("a conversation that goes on was copied to host RAM");
         for (int i = 0; i < plan.cached; ++i)
             if (global_[static_cast<size_t>(i)] != h[static_cast<size_t>(i)]) {
                 fail("global row " + std::to_string(i) + " is not the prompt's");
@@ -192,9 +202,25 @@ public:
         return finish(o);
     }
 
+    // prefill_tokens() and ingest_embeddings() on their own (PREFILL, IMG): rows [pos, pos + n) of tokens nobody knows.
+    void explicit_rows(int pos, int n) {
+        cached_prompt.clear();
+        if (!keeper.tracking()) keeper.forget_live();
+        if (pos == 0) target_swa_oldest = draft_kv_oldest = draft_kv_valid_from = kv_valid_end = 0;
+        for (int i = pos; i < pos + n; ++i) {
+            global_[static_cast<size_t>(i)] = kJunk;
+            target_[static_cast<size_t>(i % s.cap)] = {i, kJunk};
+        }
+        target_swa_oldest = std::max<int64_t>(target_swa_oldest, static_cast<int64_t>(pos) + n - s.cap);
+        keeper.rows_done(*this, pos, pos + n);
+        if (pos == 0) kv_corrupted = false;
+        kv_valid_end = pos + n;
+    }
+
     void invalidate() {
         cached_prompt.clear();
         keeper.forget_live();
+        if (!keeper.checkpoints.empty()) fail("copies of a conversation that is gone still take host RAM");
         target_swa_oldest = draft_kv_oldest = draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
@@ -205,6 +231,7 @@ private:
     std::vector<Cell> target_, draft_;
     std::mt19937 rng_;
     size_t copied_in_ = 0, copied_out_ = 0;
+    std::shared_ptr<size_t> all_copies_ = std::make_shared<size_t>(0);
     int saves_ = 0;
 
     void fail(const std::string& why) {
@@ -250,8 +277,9 @@ private:
         r.cached = match_prefix_ids(cached_prompt, q.prompt, !kv_corrupted, clamp, s.window, s.cap, target_swa_oldest,
                                     s.dflash, s.dwindow, s.block, draft_kv_oldest, draft_kv_valid_from);
         r.source = r.cached > 0 ? kResumeLive : kResumeCold;
+        if (r.cached == 0) target_swa_oldest = draft_kv_oldest = draft_kv_valid_from = 0;
         r.target_oldest = target_swa_oldest;
-        if (r.cached == 0) draft_kv_oldest = draft_kv_valid_from = 0;
+        kv_valid_end = r.cached;
         return r;
     }
 
@@ -266,6 +294,7 @@ private:
         if (p.bug_clamp_after && clamp && plan.cached > 0) {
             plan.cached = clamp(plan.cached);
             draft_kv_oldest = draft_kv_valid_from = std::min<int64_t>(draft_kv_oldest, plan.cached);
+            kv_valid_end = plan.cached;
         }
         return plan;
     }
@@ -343,8 +372,31 @@ private:
         o.ram = keeper.bytes();
         o.copied_in = std::exchange(copied_in_, 0);
         o.copied_out = std::exchange(copied_out_, 0);
-        if (o.ram > keeper.budget) fail("the copies take " + std::to_string(o.ram) + " bytes, more than the budget");
+        if (keeper.tracking()) fail("the request is over, but its prompt is not");
+        check_checkpoints(keeper.checkpoints);
+        std::set<const Copy*> held;                    // counted here, not by the class under test
+        auto add = [&held](const std::shared_ptr<void>& copy) { held.insert(static_cast<const Copy*>(copy.get())); };
+        for (const auto& c : keeper.checkpoints) add(c.rings);
+        for (const auto& e : keeper.parked) {
+            check_checkpoints(e.checkpoints);
+            add(e.rows);
+            for (const auto& c : e.checkpoints) add(c.rings);
+        }
+        size_t bytes = 0;
+        for (const Copy* c : held) bytes += c->bytes;
+        if (bytes != o.ram) fail("the copies take " + std::to_string(bytes) + " bytes, KvKeeper counts " + std::to_string(o.ram));
+        if (bytes > keeper.budget) fail("the copies take " + std::to_string(bytes) + " bytes, more than the budget");
         return o;
+    }
+
+    void check_checkpoints(const std::vector<KvCheckpoint>& list) {
+        int heads = 0;
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (i > 0 && list[i].pos <= list[i - 1].pos) fail("two copies at row " + std::to_string(list[i].pos));
+            heads += list[i].kind == CheckpointKind::Head;
+        }
+        if (heads > 1) fail("a conversation has two heads");
+        if (static_cast<int>(list.size()) > keeper.max_checkpoints) fail("more copies than allowed");
     }
 };
 

@@ -102,6 +102,19 @@ static bool tight_budgets(const Shape& s, Policy p) {
         }
         ok = ok && e.errors == 0;
     }
+    {   // the copies at the head (40) and at the user turn (120) fit, the one at the end (160) does not fit even with the head alone: both stay
+        p.keep.budget = 190;
+        Engine e(s, p);
+        std::vector<int32_t> c = {start, 9, 1, 2, eot};
+        c.resize(38, 1);
+        c.insert(c.end(), {eot, start, s.user_id});
+        c.resize(80, 2);
+        ask(e, c, {1, 2});
+        ok = ok && e.keeper.checkpoints.size() == 2 && e.keeper.checkpoints.back().kind == CheckpointKind::UserTurn;
+        c.resize(42);
+        c.resize(70, 1);                                                       // the last user message again, with other words
+        ok = ok && ask(e, c, {1}).cached == 40 && e.errors == 0;
+    }
     {   // a grew from 7 to 107 tokens, now it is too large: its older state stays. (It was read again, a gain of 7 tokens was not enough.)
         p.keep.budget = 400;
         p.keep.min_gain = 50;
@@ -122,6 +135,41 @@ static bool tight_budgets(const Shape& s, Policy p) {
     return ok;
 }
 
+// What happens to the copies when the caches are lost or written by a call without a prompt. No random run does that while copies exist.
+static bool caches_lost(const Shape& s, const Policy& p) {
+    auto ask = [](Engine& e, const std::vector<int32_t>& prompt, std::vector<int32_t> gen) {
+        Request q;
+        q.prompt = prompt;
+        q.gen = std::move(gen);
+        return e.run(q);
+    };
+    std::vector<int32_t> a = {s.start_id, 9, 1, 2, s.eot_id}, b = {s.start_id, 8, s.eot_id};
+    a.resize(60, 1);
+    b.resize(60, 2);
+    bool ok = true;
+    {   // an error, a hang-up while a picture is read: the parked conversation is still good, the live one is not
+        Engine e(s, p);
+        ask(e, a, {1, 2});
+        ok = ok && ask(e, b, {1, 2}).parked_out;
+        e.invalidate();
+        std::vector<int32_t> next = a;
+        next.insert(next.end(), {1, 2, 3});
+        const Outcome back = ask(e, next, {1, 2});                             // with its reply, as if nothing had happened
+        ok = ok && back.parked_in && !back.parked_out && back.cached == 61;
+        b.push_back(3);
+        ok = ok && ask(e, b, {1, 2}).cached <= 1 && e.errors == 0;
+    }
+    {   // rows without a prompt belong to no conversation: no copy survives them and none is made of them
+        Engine e(s, p);
+        ask(e, a, {1, 2});
+        ok = ok && !e.keeper.checkpoints.empty();
+        e.explicit_rows(0, 2 * s.chunk);
+        ok = ok && e.keeper.checkpoints.empty();
+        ok = ok && ask(e, a, {1}).cached == 0 && e.errors == 0;                // the same tokens as before, but not the same rows
+    }
+    return ok;
+}
+
 int main() {
     Shape small;                                    // the engine's proportions, about a hundred times smaller: the drafter's ring has the least room
     small.window = 16; small.chunk = 8; small.cap = 24;
@@ -129,13 +177,15 @@ int main() {
     small.max_ctx = 400; small.start_id = 50; small.user_id = 51; small.eot_id = 52;
     small.target_row_bytes = 5; small.draft_row_bytes = 2; small.global_row_bytes = 4;
 
-    std::vector<std::pair<std::string, Policy>> policies(6);
+    std::vector<std::pair<std::string, Policy>> policies(8);
     policies[0].first = "today";
     policies[1].first = "a";       policies[1].second.a = true;
     policies[2] = policies[1];     policies[2].first = "a+a2";     policies[2].second.a2 = true;
     policies[3] = policies[2];     policies[3].first = "a+a2+b";   policies[3].second.b = true;
     policies[4] = policies[3];     policies[4].first = "a+a2+b+c"; policies[4].second.c = true;
     policies[5] = policies[2];     policies[5].first = "a+a2+c";   policies[5].second.c = true;
+    policies[6] = policies[1];     policies[6].first = "a+b";      policies[6].second.b = true;    // without a2 a hang-up invalidates the caches
+    policies[7] = policies[6];     policies[7].first = "a+b+c";    policies[7].second.c = true;
     for (auto& e : policies) {
         Policy& p = e.second;
         p.verify_best = true;
@@ -162,6 +212,10 @@ int main() {
         p = full;
         p.no_ram_every = 3;
         show("host RAM often short", fuzz(small, p, 300, 60, 3000, 300), false);
+        p = full;
+        p.verify_best = false;                      // the search does not know these limits
+        p.keep.min_gain = 10; p.keep.min_loss = 6;
+        show("small gains are not worth a copy", fuzz(small, p, 300, 60, 4000, 300), false);
     }
     {
         const bool ok = tight_budgets(small, full);
@@ -169,6 +223,11 @@ int main() {
         std::printf("[%s] tight budgets: no parked conversation is given up for a copy that does not fit, the newest copy replaces older ones, "
                     "a conversation that became too large keeps its older state\n",
                     ok ? "PASS" : "FAIL");
+    }
+    {
+        const bool ok = caches_lost(small, full);
+        bad += !ok;
+        std::printf("[%s] lost caches and rows without a prompt: a parked conversation comes back, nothing of the lost one is used\n", ok ? "PASS" : "FAIL");
     }
     auto broken = [&](const char* name, bool Policy::*flag) {
         Policy p = full;
