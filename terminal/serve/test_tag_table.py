@@ -59,6 +59,15 @@ class TagTable(unittest.TestCase):
         tags["<b>"] = "\U000F0E11"
         self.assertTrue(fe._has_tag("<b>", tags))
         self.assertEqual(fe._mark("<a><b>", tags), "\U000F0E10\U000F0E11")
+        tags["<b>"] = "\U000F0E12"                               # the same number of tags: only their contents tell
+        self.assertEqual(fe.unmark_think_literals(fe._mark("<b>", tags), tags), ("<b>", [(0, 3)]))
+        tags["<c>"] = tags.pop("<a>")
+        messages = [{"role": r, "content": "<a><c>"} for r in ("user", "tool", "assistant")]
+        self.assertEqual([m["content"] for m in fe.mark_think_literals(messages, None, tags)[0]], ["<a>\U000F0E10"] * 3)
+
+    def test_a_tag_that_holds_a_mark(self):
+        tags = fe.literal_tags(["abc", "\U000F0E10x"])
+        self.assertEqual(fe._mark("abcx", tags), naive_mark("abcx", tags))
 
 
 if __name__ == "__main__":

@@ -938,7 +938,7 @@ _REFUSAL = re.compile(r"NoSuchTool|rejected before execution|unavailable tool|un
 def _refusal(text: str) -> bool:
     """#6120: a tool result in which the client says the tool called does not exist (so the call never ran)."""
     low = (text or "").casefold()                       # the case-insensitive search is slow on a long result: every alternative has one of these words
-    return ("tool" in low or "rejected before execution" in low) and bool(_REFUSAL.search(text))
+    return ("tool" in low or "rejected" in low) and bool(_REFUSAL.search(text))
 
 
 def with_history_tools(tools, req) -> list:

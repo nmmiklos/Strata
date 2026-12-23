@@ -16,6 +16,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import math
 import logging
@@ -599,8 +600,7 @@ class _TagTable:
     """What the tag checks need of one `tags` table, built once.  A model can have thousands of control tokens (Muse Glimmer: 2,048), and looking for
     each of them in every string of a long agent conversation took longer than the template and the tokenizer together."""
     def __init__(self, tags: dict[str, str]):
-        self.tags, self.size = tags, len(tags)
-        self.own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+        self.tags = dict(tags)
         self.order = {tag: i for i, tag in enumerate(tags)}
         groups: dict[str, set[str]] = {}
         for tag in tags:
@@ -614,6 +614,17 @@ class _TagTable:
             else:
                 spans.append([c, c])
         self.mark_re = re.compile("[" + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in spans) + "]" if spans else "(?!)")
+        self.nested = any(map(self.mark_re.search, tags))       # a tag's text holds a mark: replacing one tag can complete another
+
+    @functools.cached_property
+    def own(self) -> _TagTable:
+        """The tags an assistant message has marked: it keeps its own tool tags as written."""
+        return _TagTable({t: v for t, v in self.tags.items() if t not in TOOL_LITERAL_TAGS})
+
+    def mark(self, text: str) -> str:
+        for tag in self.order if self.nested else self.find(text):
+            text = text.replace(tag, self.tags[tag])
+        return text
 
     def find(self, text: str, first: bool = False):
         """The tags that occur in `text`, in the table's order (`first`: True at the first one)."""
@@ -633,22 +644,24 @@ class _TagTable:
 _TAG_TABLES: dict[int, _TagTable] = {}
 
 
-def _tag_table(tags: dict[str, str]) -> _TagTable:
+def _tag_table(tags: dict[str, str] | _TagTable) -> _TagTable:
+    """The table of `tags`.  A dict is compared with the one the table was built from (30 us for 2,048 tags), so whoever checks many strings gets the table
+    once and hands that on."""
+    if isinstance(tags, _TagTable):
+        return tags
     t = _TAG_TABLES.get(id(tags))
-    if t is None or t.tags is not tags or t.size != len(tags):
+    if t is None or t.tags != tags:
         if len(_TAG_TABLES) > 16:
             _TAG_TABLES.clear()
         t = _TAG_TABLES[id(tags)] = _TagTable(tags)
     return t
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
-    for tag in _tag_table(tags).find(text):
-        text = text.replace(tag, tags[tag])
-    return text
+def _mark(text: str, tags: dict[str, str] | _TagTable = LITERAL_TAGS) -> str:
+    return _tag_table(tags).mark(text)
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _mark_deep(v, tags: dict[str, str] | _TagTable = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
     if isinstance(v, dict):
@@ -658,7 +671,7 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: dict[str, str] | _TagTable = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
         return bool(_tag_table(tags).find(v, first=True))
     if isinstance(v, dict):
@@ -671,7 +684,7 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: dict[str, str] | _TagTable):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
@@ -709,9 +722,11 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
 def mark_json_literals(value, tags: dict[str, str] = LITERAL_TAGS):
     """(value, changed): a JSON structure (a tool list, a response schema) with every literal control tag marked in its string VALUES and in its dict KEYS.  mark_think_literals marks
     values only; a property named like a control token would still become the control token when the prompt is encoded with the literals parsed."""
+    tags = _tag_table(tags)
+
     def has(v):
         if isinstance(v, str):
-            return any(tag in v for tag in tags)
+            return _has_tag(v, tags)
         if isinstance(v, dict):
             return any(has(k) or has(x) for k, x in v.items())
         if isinstance(v, list):
@@ -736,10 +751,11 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
     inline) keeps that one block as the model's markers, as before. An assistant's thinking is a field a client reads
     back as text, so its tool tags are marked like any other role's."""
+    tags = _tag_table(tags)
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = _tag_table(tags).own
+    own = tags.own
     for m in messages:
         m = dict(m)
         content = m.get("content")
