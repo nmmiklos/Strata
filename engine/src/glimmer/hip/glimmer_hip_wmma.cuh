@@ -37,7 +37,8 @@ namespace detail {
 // A kernel in CU mode keeps each group on one compute unit, where group memory moves twice as many bytes per cycle; the default (WGP mode) spreads a group
 // over two. The results are the same. It pays off for kernels that wait for group memory and have many groups per compute unit: groups are also handed out
 // per compute unit then, so a few of them fill the card less evenly. The launches choose by what was faster when measured on RDNA4. In CU mode (*_cu and
-// k_hip_wmma_q8_0): int8 products of more than 16 columns, except NVFP4 (type 40), and Q8_0 and Q2_0 at any width; dense products with many blocks.
+// k_hip_wmma_q8_0): Q8_0 and Q2_0 at any width; the other int8 formats when one launch computes more than 16 columns, so never Q6_K, which goes 16 at a
+// time, nor the last 1 to 16 columns of a product cut into 32s; not NVFP4 (type 40); dense 64x64 blocks that load ahead, from 512 blocks.
 // -DGLIMMER_CU_MODE= builds without it.
 #ifndef GLIMMER_CU_MODE
 #if defined(__gfx1200__) || defined(__gfx1201__)
