@@ -130,7 +130,7 @@ The server also needs the tokenizer as a folder. The engine writes it from the m
 ```
 
 - `"drafting": "off"` concerns other models. The drafter of this one is on through `--draft`.
-- `"lazy_load": true` loads the model with the first message, so the server can run all day without taking graphics memory. Write `--max-context` and not `--ctx` then: with `--ctx` the server reports a context of 4,096 until the model is loaded.
+- `"lazy_load": true` loads the model with the first message, so the server can run all day without taking graphics memory. Write `--max-context` and not `--ctx` then: with `--ctx` the server reports a context of 4,096 until the model is loaded. The chat page also says until then that pictures are off. A POST to `/load`, like the one to `/unload` below, loads the model right away. Over the API a picture works as the first message, too.
 - `"seed": -1` needs the server files of this branch. The original ones do not start with it.
 
 **4. Start the server** from this checkout. The engine alone is not enough, part of the gain is in the server files:
