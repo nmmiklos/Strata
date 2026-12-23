@@ -877,6 +877,12 @@ static void test_kv_retention() {
         CHECK_EQ(cps.size(), size_t(1), "case20 one is left");
         CHECK_EQ(cps[0].draft_floor, 4999, "case20 a copy without drafter rows has none after the cut either");
         CHECK_TRUE(cps[0].kind == CheckpointKind::Head, "case20 and it is kept like the more valuable of the two");
+        for (const int64_t rows : {4501, 4500}) {
+            cps = {checkpoint(5000)};
+            cps[0].turn = 4500;                    // it stands in for the start of a user turn
+            trim_checkpoints(cps, rows, win, cap);
+            CHECK_EQ(cps[0].turn, rows > 4500 ? int64_t(4500) : int64_t(-1), "case20 only as long as that place is below its end");
+        }
         std::printf("[PASS] Case 20: copies follow the token list\n");
     }
 
@@ -956,14 +962,36 @@ static void test_kv_retention() {
         CHECK_TRUE(plan.source == 0 && plan.cached == 11500, "case22 and the plan says so");
 
         // what a checkpoint is worth: the tokens down to the one below it, nothing if the one above it or the rings of the conversation serve its place, too
-        const std::vector<KvCheckpoint> cps = {checkpoint(9000, CheckpointKind::Head), checkpoint(30000), checkpoint(50000), checkpoint(51000), checkpoint(53000)};
-        const SwaRing rings{win, cap, 54000 - cap};
-        CHECK_EQ(tokens_saved(cps, 0, rings), 9000, "case22 the lowest one saves everything below it");
-        CHECK_EQ(tokens_saved(cps, 1, rings), 21000, "case22 one in the middle, the tokens since the one before");
-        CHECK_EQ(tokens_saved(cps, 2, rings), 0, "case22 1,000 tokens below the next one: that one serves both places");
-        CHECK_EQ(tokens_saved(cps, 3, rings), 1000, "case22 2,000 tokens below the next one");
-        CHECK_EQ(tokens_saved(cps, 4, rings), 0, "case22 the rings of the conversation itself still reach this place");
-        CHECK_EQ(tokens_saved(cps, 4, {win, cap, 55000 - cap}), 2000, "case22 1,000 tokens later they do not");
+        for (const bool turns : {false, true}) {
+            const std::vector<KvCheckpoint> cps = {checkpoint(9000, CheckpointKind::Head), checkpoint(30000), checkpoint(50000), checkpoint(51000), checkpoint(53000)};
+            const SwaRing rings{win, cap, 54000 - cap};
+            CHECK_EQ(tokens_saved(cps, 0, rings, turns), 9000, "case22 the lowest one saves everything below it");
+            CHECK_EQ(tokens_saved(cps, 1, rings, turns), 21000, "case22 one in the middle, the tokens since the one before");
+            CHECK_EQ(tokens_saved(cps, 2, rings, turns), 0, "case22 1,000 tokens below the next one: that one serves both places");
+            CHECK_EQ(tokens_saved(cps, 3, rings, turns), 1000, "case22 2,000 tokens below the next one");
+            CHECK_EQ(tokens_saved(cps, 4, rings, turns), 0, "case22 the rings of the conversation itself still reach this place");
+            CHECK_EQ(tokens_saved(cps, 4, {win, cap, 55000 - cap}, turns), 2000, "case22 1,000 tokens later they do not");
+            // to the row: a copy at 50,000 and rings that end there serve a place 1,025 tokens back, but not one 1,026 tokens back (case 17)
+            for (const int back : {1025, 1026}) {
+                const KvCheckpoint low = checkpoint(50000 - back);
+                const int64_t worth = back == 1026 ? low.pos : 0;
+                CHECK_EQ(tokens_saved({low}, 0, {win, cap, 50000 - cap}, turns), worth, "case22 the last place the rings serve");
+                CHECK_EQ(tokens_saved({low, checkpoint(50000)}, 0, {win, cap, 90000 - cap}, turns), worth, "case22 the last place the copy above serves");
+            }
+            // The turn began at 90,965. The rings reach the copy made one step later, but not that start any more, and the copy made there is gone: this one stands in for it.
+            KvCheckpoint step = checkpoint(91550), next = checkpoint(92500);
+            step.turn = 90965;
+            const KvCheckpoint head = checkpoint(9000, CheckpointKind::Head);
+            const SwaRing later{win, cap, 92514 - cap};
+            CHECK_EQ(tokens_saved({head, step}, 1, later, turns), turns ? 81965 : 0, "case22 the start of the turn, if prompts come back to it");
+            CHECK_EQ(tokens_saved({head, step}, 1, {win, cap, 91990 - cap}, turns), 0, "case22 the rings still serve it");
+            CHECK_EQ(tokens_saved({head, step}, 1, {win, cap, 91991 - cap}, turns), turns ? 81965 : 0, "case22 one token later they do not");
+            CHECK_EQ(tokens_saved({head, step, next}, 1, later, turns), turns ? 81965 : 0, "case22 the copy above does not serve it either");
+            CHECK_EQ(tokens_saved({head, step, checkpoint(91900)}, 1, later, turns), 0, "case22 one that does");
+            CHECK_EQ(tokens_saved({head, checkpoint(90965, CheckpointKind::UserTurn), step}, 2, later, turns), 0, "case22 the copy made there still exists");
+            CHECK_EQ(tokens_saved({head, checkpoint(91200), step}, 2, later, turns), 0, "case22 the copy below reaches further than that place");
+            CHECK_EQ(tokens_saved({head, step}, 1, {win, cap, 95000 - cap}, turns), 82550, "case22 far from the end it counts for its own place");
+        }
 
         CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76999, 1024), "case22 the same prompt again: the discarded reply is not kept");
         CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76900, 1024), "case22 the last message edited");
