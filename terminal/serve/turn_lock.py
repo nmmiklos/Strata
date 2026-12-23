@@ -30,21 +30,23 @@ class TurnLock:
         return next(self._numbers)
 
     def acquire(self, blocking: bool = True, timeout: float = -1, ticket: int | None = None) -> bool:
-        with self._mutex:
-            if not self._held:                  # (nobody waits then: release() hands the turn over)
-                self._held = True
-                return True
-            if not blocking:
-                return False
-            place = _Place(self.ticket() if ticket is None else ticket)
-            bisect.insort(self._line, place, key=lambda p: p.number)
+        place = took = None
         try:
+            with self._mutex:
+                if not self._held:              # (nobody waits then: release() hands the turn over)
+                    self._held = took = True
+                    return True
+                if not blocking:
+                    return False
+                place = _Place(self.ticket() if ticket is None else ticket)
+                bisect.insort(self._line, place, key=lambda p: p.number)
             if not place.gate.acquire(timeout=timeout):
                 self._leave(place)
             return place.mine                   # also when release() gave it the turn just after the wait had ended
-        except BaseException:                   # Ctrl+C in the main thread: the turn must not go to a waiter that is gone
-            self._leave(place)
-            if place.mine:
+        except BaseException:                   # Ctrl+C in the main thread: the turn must not stay with a caller or go to a waiter that is gone
+            if place is not None:
+                self._leave(place)
+            if took or (place is not None and place.mine):
                 self.release()
             raise
 

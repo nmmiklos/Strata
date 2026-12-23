@@ -82,6 +82,24 @@ class Order(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt, lock.acquire)
             self.assertEqual((lock._line, lock.locked()), ([], not Interrupted.handed))
 
+    def test_a_turn_given_just_after_a_timeout_is_kept(self):
+        """release() hands the turn over between the end of the wait and the moment the waiter leaves the line."""
+        lock = self.lock
+
+        class Late:
+            def acquire(self, timeout=None):
+                if timeout is not None:
+                    lock.release()
+                return False                            # the wait itself ended without the turn
+
+            def release(self):
+                pass
+        with mock.patch("serve.turn_lock.threading.Lock", Late):
+            self.assertTrue(lock.acquire(timeout=0.01))
+        self.assertEqual((lock._line, lock.locked()), ([], True))
+        lock.release()
+        self.assertFalse(lock.locked())
+
     def test_an_interrupt_after_a_timeout_gives_the_turn_back(self):
         """Ctrl+C while the thread takes itself out of the line, just after the turn was handed to it."""
         lock, mutex = self.lock, self.lock._mutex
@@ -103,6 +121,40 @@ class Order(unittest.TestCase):
         self.assertRaises(KeyboardInterrupt, lock.acquire, timeout=0)
         self.assertEqual((lock._line, lock.locked()), ([], False))
         self.assertTrue(lock.acquire(blocking=False))
+
+    def test_an_interrupt_right_after_standing_in_line(self):
+        """Ctrl+C at the first place where Python looks for signals after the place was put into the line (the end of `with self._mutex`)."""
+        lock, mutex = self.lock, self.lock._mutex
+
+        class Interrupted:
+            def __enter__(self):
+                return mutex.__enter__()
+
+            def __exit__(self, *exc):
+                mutex.__exit__(*exc)
+                lock._mutex = mutex
+                raise KeyboardInterrupt
+        lock._mutex = Interrupted()
+        self.assertRaises(KeyboardInterrupt, lock.acquire, timeout=5)
+        self.assertEqual(lock._line, [])
+        lock.release()                                  # the holder is done: nobody waits, so the turn is free
+        self.assertTrue(lock.acquire(blocking=False))
+
+    def test_an_interrupt_right_after_taking_the_free_turn(self):
+        lock, mutex = TurnLock(), None
+        mutex = lock._mutex
+
+        class Interrupted:
+            def __enter__(self):
+                return mutex.__enter__()
+
+            def __exit__(self, *exc):
+                mutex.__exit__(*exc)
+                lock._mutex = mutex
+                raise KeyboardInterrupt
+        lock._mutex = Interrupted()
+        self.assertRaises(KeyboardInterrupt, lock.acquire)
+        self.assertTrue(lock.acquire(blocking=False))   # the caller never got the turn, so it is free
 
     def test_many_threads_with_timeouts(self):
         """One holder at a time, and no turn is lost when it is handed over just as a wait ends."""
