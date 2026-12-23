@@ -2,8 +2,9 @@
 """Check the KV copies of strata-glimmer's HIP engine (save_kv, load_kv, copy_kv) without a GPU.
 
 The code is taken as it is from glimmer_hip_engine.cu and compiled against a stand-in for the card: a queue that does its
-work as late as it may. Checked: every byte comes back and no other byte changes; no pinned memory means "no copy" and not
-an error; after a failed call the next copy is right again. Not checked: the driver, real memory shortage, speed.
+work as late as it may. Checked: every byte comes back and no other byte changes, also when a copy uses the memory of an
+earlier one; no pinned memory, no host memory or too little free host RAM means "no copy" and not an error, and then
+nothing unused stays reserved; after a failed call the next copy is right again. Not checked: the driver, speed.
 The code is found by the texts given to section(). When they move, change them here.
 Run with Python 3 and a C++20 compiler (CXX, default c++), or with pytest.
 """
@@ -28,6 +29,7 @@ CARD = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <new>
 #include <stdexcept>
 #include <string>
 using namespace strata::glimmer;
@@ -40,10 +42,16 @@ constexpr int cudaSuccess = 0, cudaErrorMemoryAllocation = 2, kBroken = 3, kStre
 constexpr int cudaHostAllocPortable = 1, cudaEventDefault = 0, cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2;
 std::vector<std::function<void()>> work;  // the card's queue; nothing in it runs before somebody waits for it
 size_t done = 0;
-bool no_memory = false;
+bool no_memory = false, no_host_memory = false;
+size_t new_blocks = 0;                    // asked of the system
 int calls = 0, fail_at = 0;               // the call with this number fails
 int rows_wanted = 0, rows_mapped = 0;
 
+void* operator new[](size_t n, const std::nothrow_t&) noexcept {  // only the blocks of the copies come from here
+    if (no_host_memory) return nullptr;
+    ++new_blocks;
+    try { return ::operator new[](n); } catch (...) { return nullptr; }
+}
 bool broken() { return ++calls == fail_at; }
 int finish(size_t n) { while (done < n) work[done++](); return cudaSuccess; }
 const char* cudaGetErrorString(int e) { return e == cudaErrorMemoryAllocation ? "out of memory" : "broken"; }
@@ -87,12 +95,13 @@ struct Engine {
         int stream = kStream;
         uint8_t *cache_k[2], *cache_v[2], *cache_k8[2], *cache_v8[2], *df_cache_k[2], *df_cache_v[2];
     } ws[1]{};
-    struct Budget { size_t usable_budget_bytes = 1ull << 35; };
+    struct Budget { size_t usable_budget_bytes; };
+    size_t host_ram = 1ull << 35;                  // free without the blocks of the copies
     KvMode global_kv_mode = KvMode::Fp16, swa_kv_mode = KvMode::Q8;
     bool keep_kv = true, paged_batch_active = false;
     int parallel_slots = 1, target_swa_ring_cap = 19, draft_kv_ring_cap = 27;
     size_t kv_row_bytes_for_mode(KvMode m, int, int) { return m == KvMode::Fp16 ? 2 : 1; }
-    Budget probe_host_ram_budget() { return {}; }
+    Budget probe_host_ram_budget() { return {host_ram - kv_host_blocks.total() * kKvBlock}; }
     void ensure_kv_mapped(int rows) { rows_mapped = rows; }
 '''
 
@@ -126,7 +135,7 @@ int main() {
     w.df_cache_v[0] = p + 2 * (kGlobal + kRing) + kDraft;
 
     no_memory = true;
-    REQUIRE(!e.save_kv(10, true, true) && work.empty());
+    REQUIRE(!e.save_kv(10, true, true) && work.empty() && e.kv_host_blocks.total() == 0);
     no_memory = false;
 
     int layouts = 0;
@@ -149,12 +158,58 @@ int main() {
                 ++layouts;
             }
 
+    // The largest layout takes 6 * H and a few bytes: 7 blocks, and all copies before it used the same ones.
+    const size_t rows = 3 * H / 2, blocks = 7;
+    REQUIRE(e.kv_host_blocks.total() == blocks && new_blocks == blocks);
+
+    // Two copies at the same time do not share a block.
+    rows_wanted = static_cast<int>(rows);
+    card = before;
+    auto first = e.save_kv(rows, true, true);
+    std::vector<uint8_t> other(before);
+    for (size_t i = 0; i < kEnd; ++i) other[i] = static_cast<uint8_t>(before[i] ^ 0x5a);
+    card = other;
+    auto second = e.save_kv(rows, true, true);
+    REQUIRE(e.kv_host_blocks.total() == 2 * blocks);
+    e.load_kv(first.get());
+    REQUIRE(std::equal(card.begin(), card.begin() + kEnd, before.begin()));
+    e.load_kv(second.get());
+    REQUIRE(std::equal(card.begin(), card.begin() + kEnd, other.begin()));
+
+    // Host RAM for so many blocks next to what has to stay free: spare blocks count as already there. When that is not enough, they are given back.
+    second.reset();                                // 7 blocks in use, 7 spare
+    const auto room = [&](size_t n) { e.host_ram = Engine::kKvHostFree + n * Engine::kKvBlock; };
+    const auto copy_of = [&](size_t n) { return e.save_kv(static_cast<int64_t>(n), true, true); };  // 7 blocks for `rows`, 5 for H
+    room(2 * blocks);
+    second = copy_of(rows);
+    REQUIRE(second && e.kv_host_blocks.total() == 2 * blocks && new_blocks == 2 * blocks);
+    second.reset();
+    room(2 * blocks - 1);                          // others took a little: not enough for a copy of the same size
+    REQUIRE(!copy_of(rows) && e.kv_host_blocks.total() == blocks);
+    room(2 * blocks);
+    second = copy_of(rows);                        // new memory, exactly enough
+    REQUIRE(second && e.kv_host_blocks.total() == 2 * blocks && new_blocks == 3 * blocks);
+    second.reset();
+    room(2 * blocks - 1);
+    second = copy_of(H);                           // a smaller one: 5 blocks fit when the 7 spare ones are given back
+    REQUIRE(second && e.kv_host_blocks.total() == blocks + 5);
+    second.reset();
+    e.host_ram = 1ull << 35;
+    no_host_memory = true;
+    REQUIRE(copy_of(H) && e.kv_host_blocks.total() == blocks + 5);   // needs no new memory
+    REQUIRE(!copy_of(rows) && e.kv_host_blocks.total() == blocks);   // needs 2 more
+    no_host_memory = false;
+    std::fill(card.begin(), card.end(), uint8_t(255));
+    e.load_kv(first.get());                        // all that did not touch the first copy
+    REQUIRE(std::equal(card.begin(), card.begin() + kEnd, before.begin()));
+    first.reset();
+
     // Every call to the card fails once. The failed copy may leave work in the queue; the next one must still be right.
     card = before;
-    const auto good = e.save_kv(3 * H / 2, true, true);
+    const auto good = e.save_kv(rows, true, true);
     int failures = 0;
     for (bool load : {false, true}) {
-        const auto copy = [&] { load ? e.load_kv(good.get()) : void(e.save_kv(3 * H / 2, true, true)); };
+        const auto copy = [&] { load ? e.load_kv(good.get()) : void(e.save_kv(rows, true, true)); };
         calls = 0;
         copy();
         const int n = calls;
@@ -168,10 +223,11 @@ int main() {
             REQUIRE(thrown);
             e.load_kv(good.get());
             REQUIRE(done == work.size() && std::equal(card.begin(), card.begin() + kEnd, before.begin()));
+            REQUIRE(e.kv_host_blocks.total() == 2 * blocks);  // those of the failed copy came back
             ++failures;
         }
     }
-    std::printf("no pinned memory: no copy; %d layouts and %d failed calls: all bytes right\n", layouts, failures);
+    std::printf("no memory: no copy; %d layouts and %d failed calls: all bytes right, no block lost\n", layouts, failures);
 }
 '''
 

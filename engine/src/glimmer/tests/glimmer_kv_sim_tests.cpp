@@ -258,7 +258,7 @@ static bool staged_copies() {
                 while (worked < n) work[worked++]();
             };
             copy_through_stage(
-                ranges, host.data(), to_card, stage.data(), half,
+                ranges, [&](size_t i) { return host.data() + i * half; }, to_card, stage.data(), half,
                 [&](void* at, uint8_t* s, size_t n) {
                     work.push_back([=] { to_card ? std::memcpy(at, s, n) : std::memcpy(s, at, n); });
                     if (!late) work_to(work.size());
@@ -271,12 +271,48 @@ static bool staged_copies() {
     return true;
 }
 
+// KvBlockPool with random sizes: a block has one owner, a dropped copy leaves its blocks to the next one, and no memory left is not the end of it.
+static bool block_pool() {
+    std::mt19937 rng(20261223);
+    for (int round = 0; round < 2000; ++round) {
+        KvBlockPool pool(sizeof(int));
+        std::vector<KvBlockPool::Blocks> copies(1 + rng() % 6);
+        size_t most = 0;                            // blocks in use at the same time since the last release
+        for (int step = 0; step < 60; ++step) {
+            KvBlockPool::Blocks& c = copies[rng() % copies.size()];
+            pool.give(c);
+            size_t used = 0;
+            for (const auto& x : copies) used += x.size();
+            if (rng() % 10 == 0) {
+                pool.release();
+                if (pool.total() != used) return false;
+                most = used;
+            }
+            const size_t n = rng() % 9;
+            if (!pool.take(n, c) || c.size() != n) return false;
+            most = std::max(most, used + n);
+            if (pool.total() != most || pool.missing(most - used - n) != 0 || pool.missing(most - used - n + 1) != 1) return false;
+            const int id = static_cast<int>(&c - copies.data());
+            for (auto& b : c) std::memcpy(b.get(), &id, sizeof id);
+            for (size_t k = 0; k < copies.size(); ++k) {
+                for (auto& b : copies[k]) {
+                    if (*reinterpret_cast<const int*>(b.get()) != static_cast<int>(k)) return false;
+                }
+            }
+        }
+    }
+    volatile size_t huge = std::numeric_limits<size_t>::max() / 4;   // more than the system can give
+    KvBlockPool pool(huge);
+    KvBlockPool::Blocks c;
+    return !pool.take(2, c) && c.empty() && pool.total() == 0 && pool.missing(1) == 1 && pool.count(1) == 1 && pool.count(0) == 0;
+}
+
 int main() {
     Shape small;                                    // the engine's proportions, about a hundred times smaller: the drafter's ring has the least room
     small.window = 16; small.chunk = 8; small.cap = 24;
     small.dwindow = 16; small.block = 2; small.dcap = 20;
     small.max_ctx = 400; small.start_id = 50; small.user_id = 51; small.eot_id = 52;
-    small.target_row_bytes = 5; small.draft_row_bytes = 2; small.global_row_bytes = 4;
+    small.target_row_bytes = 5; small.draft_row_bytes = 2; small.global_row_bytes = 4; small.block_bytes = 1;
 
     std::vector<std::pair<std::string, Policy>> policies(8);
     policies[0].first = "today";
@@ -339,6 +375,11 @@ int main() {
         const bool ok = staged_copies();
         bad += !ok;
         std::printf("[%s] copies through two pinned halves: every byte arrives, with a fast card and with one that works as late as it may\n", ok ? "PASS" : "FAIL");
+    }
+    {
+        const bool ok = block_pool();
+        bad += !ok;
+        std::printf("[%s] blocks of host RAM: one owner each, used again, given back when the host is short\n", ok ? "PASS" : "FAIL");
     }
     auto broken = [&](const char* name, bool Policy::*flag) {
         Policy p = full;

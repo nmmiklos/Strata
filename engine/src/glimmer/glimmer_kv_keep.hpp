@@ -18,6 +18,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -358,7 +359,7 @@ private:
         while (!parked.empty() && bytes() + n.bytes > budget) {     // ... then among the parked ones
             parked.erase(std::min_element(parked.begin(), parked.end(), [](const auto& a, const auto& b) { return a.last_use < b.last_use; }));
         }
-        kept.clear();                            // gives the host RAM of the copies above back before the new one is made
+        kept.clear();                            // gives the memory of the copies above back before the new one is made
         n.rings = c.save_kv(pos, false, with_draft);
         if (n.rings) checkpoints.push_back(std::move(n));   // else the host has no RAM left: what was given up above stays given up
     }
@@ -411,8 +412,60 @@ private:
     }
 };
 
-// One long copy between `ranges` on the card, one after the other, and `host`, through a small pinned buffer: `stage` has two halves of `half` bytes, and
+// The host RAM of the copies, in blocks of one size that a dropped copy leaves to the next one. With new memory for every copy (158 MiB per prompt) Linux
+// has to make room all the time, and while it swaps out or moves memory that is registered with the card, the driver stops the card.
+// KvKeeper drops copies before it makes a new one, so there are never more blocks than its budget allows. Not for use by two threads at a time.
+class KvBlockPool {
+public:
+    using Blocks = std::vector<std::unique_ptr<uint8_t[]>>;
+    const size_t block;                              // bytes
+
+    explicit KvBlockPool(size_t block_bytes) : block(block_bytes) {}
+
+    size_t count(size_t bytes) const { return (bytes + block - 1) / block; }
+    size_t total() const { return total_; }          // blocks that exist, in use or spare
+    size_t missing(size_t n) const { return n > spare_.size() ? n - spare_.size() : 0; }  // blocks take(n) has to ask the system for
+
+    // Adds n blocks to `to`. false: the system has no memory left. Then `to` is as before, and the pool has given back what nobody uses.
+    bool take(size_t n, Blocks& to) {
+        const size_t before = to.size();
+        to.reserve(before + n);
+        spare_.reserve(total_ + missing(n));         // so give() never needs memory
+        for (; n > 0 && !spare_.empty(); --n) {
+            to.push_back(std::move(spare_.back()));
+            spare_.pop_back();
+        }
+        for (; n > 0; --n) {
+            std::unique_ptr<uint8_t[]> b(new (std::nothrow) uint8_t[block]);
+            if (!b) {
+                for (; to.size() > before; to.pop_back()) spare_.push_back(std::move(to.back()));
+                release();
+                return false;
+            }
+            to.push_back(std::move(b));
+            ++total_;
+        }
+        return true;
+    }
+
+    void give(Blocks& from) noexcept {
+        for (auto& b : from) spare_.push_back(std::move(b));
+        from.clear();
+    }
+
+    void release() noexcept {                        // spare blocks go back to the system
+        total_ -= spare_.size();
+        spare_.clear();
+    }
+
+private:
+    Blocks spare_;
+    size_t total_ = 0;
+};
+
+// One long copy between `ranges` on the card, one after the other, and host RAM, through a small pinned buffer: `stage` has two halves of `half` bytes, and
 // the card works on one while the host works on the other.
+//     host(size_t i)                                 where bytes [i * half, (i + 1) * half) of the copy are in host RAM
 //     card(void* at, uint8_t* stage, size_t bytes)   starts a copy between the card and the stage without waiting for it
 //     mark(int h)                                    called when all copies of half h have been started
 //     wait(int h)                                    returns when the copies before the last mark(h) are done
@@ -422,8 +475,8 @@ struct CardRange {
     size_t bytes = 0;
 };
 
-template <class Card, class Mark, class Wait>
-void copy_through_stage(const std::vector<CardRange>& ranges, uint8_t* host, bool to_card, uint8_t* stage, size_t half, Card&& card, Mark&& mark, Wait&& wait) {
+template <class Host, class Card, class Mark, class Wait>
+void copy_through_stage(const std::vector<CardRange>& ranges, Host&& host, bool to_card, uint8_t* stage, size_t half, Card&& card, Mark&& mark, Wait&& wait) {
     size_t total = 0, range = 0, done = 0;  // the card's side has been started up to byte `done` of ranges[range]
     for (const CardRange& r : ranges) total += r.bytes;
     const size_t parts = (total + half - 1) / half;
@@ -443,7 +496,7 @@ void copy_through_stage(const std::vector<CardRange>& ranges, uint8_t* host, boo
     if (to_card) {
         for (size_t part = 0; part < parts; ++part) {
             if (part >= 2) wait(static_cast<int>(part & 1));
-            std::memcpy(stage + (part & 1) * half, host + part * half, size(part));
+            std::memcpy(stage + (part & 1) * half, host(part), size(part));
             start(part);
         }
         return;
@@ -452,7 +505,7 @@ void copy_through_stage(const std::vector<CardRange>& ranges, uint8_t* host, boo
         if (part < parts) start(part);
         if (part == 0) continue;
         wait(static_cast<int>((part - 1) & 1));
-        std::memcpy(host + (part - 1) * half, stage + ((part - 1) & 1) * half, size(part - 1));
+        std::memcpy(host(part - 1), stage + ((part - 1) & 1) * half, size(part - 1));
     }
 }
 

@@ -917,12 +917,17 @@ struct GlimmerEngine::Impl {
 
     // ---- KV copies in host RAM (glimmer_kv_keep.hpp): one GPU, solo requests ----
     static constexpr size_t kKvHostFree = 4ull << 30;  // host RAM that has to stay available
+    static constexpr size_t kKvBlock = 4u << 20;       // of a copy in host RAM, and half of the pinned buffer
+    KvBlockPool kv_host_blocks{kKvBlock};              // before the keeper: its copies give their blocks back when it goes
     KvKeeper kv_keeper;
 
     struct KvBytes {                                   // rows [0, rows) of the caches
+        KvBlockPool& pool;
         int64_t rows = 0;
         bool global = false, draft = false;            // the target's rings are always included
-        std::unique_ptr<uint8_t[]> data;
+        KvBlockPool::Blocks blocks;
+        explicit KvBytes(KvBlockPool& p) : pool(p) {}
+        ~KvBytes() { pool.give(blocks); }
     };
 
     bool use_kv_keeper() const noexcept {
@@ -954,16 +959,15 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    size_t kv_range_bytes(int64_t rows, bool global, bool draft) {
+    size_t kv_range_bytes(int64_t rows, bool global, bool draft) {  // in host RAM: whole blocks
         size_t n = 0;
         for_each_kv_range(rows, global, draft, [&](void*, size_t bytes) { n += bytes; });
-        return n;
+        return kv_host_blocks.count(n) * kKvBlock;
     }
 
     // The copies go through this pinned buffer, never straight between the card and ordinary memory. For a direct copy HIP registers the ordinary memory
     // with the card, and when registered memory is freed or swapped out, the Linux driver stops all queues of the process for a while. Measured on an
     // RX 9070 XT in a growing conversation: 5 ms of stopped queues per reply with direct copies, none with this buffer.
-    static constexpr size_t kKvStageHalf = 4u << 20;
     PinnedBuf<uint8_t> h_kv_stage;
     CudaEventGuard ev_kv_stage[2];
 
@@ -977,7 +981,7 @@ struct GlimmerEngine::Impl {
         cudaStream_t stream = ws[0].stream;
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
         copy_through_stage(
-            ranges, h.data.get(), to_card, h_kv_stage.get(), kKvStageHalf,
+            ranges, [&](size_t i) { return h.blocks[i].get(); }, to_card, h_kv_stage.get(), kKvBlock,
             [&](void* at, uint8_t* stage, size_t bytes) {
                 GLIMMER_CUDA_CHECK(to_card ? cudaMemcpyAsync(at, stage, bytes, cudaMemcpyHostToDevice, stream)
                                            : cudaMemcpyAsync(stage, at, bytes, cudaMemcpyDeviceToHost, stream));
@@ -989,16 +993,19 @@ struct GlimmerEngine::Impl {
 
     // nullptr: not enough host RAM. A missing copy only costs time later.
     std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
-        const size_t need = kv_range_bytes(rows, global, draft);
-        if (probe_host_ram_budget().usable_budget_bytes < need + kKvHostFree) return nullptr;
-        auto h = std::make_shared<KvBytes>();
+        const size_t n = kv_range_bytes(rows, global, draft) / kKvBlock;
+        auto fits = [&] { return probe_host_ram_budget().usable_budget_bytes >= kv_host_blocks.missing(n) * kKvBlock + kKvHostFree; };
+        if (!fits()) {
+            kv_host_blocks.release();                  // others need this memory more than the next copies do
+            if (!fits()) return nullptr;
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (!h_kv_stage && !h_kv_stage.try_alloc(2 * kKvBlock)) return nullptr;  // kept until the end, so load_kv() always has it
+        auto h = std::make_shared<KvBytes>(kv_host_blocks);
         h->rows = rows;
         h->global = global;
         h->draft = draft;
-        h->data.reset(new (std::nothrow) uint8_t[need]);
-        if (!h->data) return nullptr;
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (!h_kv_stage && !h_kv_stage.try_alloc(2 * kKvStageHalf)) return nullptr;  // kept until the end, so load_kv() always has it
+        if (!kv_host_blocks.take(n, h->blocks)) return nullptr;
         copy_kv(*h, false);
         return h;
     }

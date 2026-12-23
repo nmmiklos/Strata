@@ -25,6 +25,7 @@ struct Shape {
     bool dflash = true;
     int32_t start_id = 200022, user_id = -7, eot_id = 200008;
     size_t target_row_bytes = 39936, draft_row_bytes = 20480, global_row_bytes = 4160;
+    size_t block_bytes = 4u << 20;                 // copies take whole blocks of host RAM
 };
 
 struct Policy {
@@ -63,7 +64,13 @@ struct Copy {
     std::vector<uint64_t> global;
     size_t bytes = 0;
     std::shared_ptr<size_t> all;                    // host RAM of all copies that exist
-    ~Copy() { if (all) *all -= bytes; }
+    KvBlockPool* pool = nullptr;                    // eight bytes stand for a block; each holds the number of the copy it belongs to
+    KvBlockPool::Blocks blocks;
+    uint64_t number = 0;
+    ~Copy() {
+        if (all) *all -= bytes;
+        if (pool) pool->give(blocks);
+    }
 };
 
 class Engine {
@@ -79,6 +86,7 @@ public:
     bool kv_corrupted = false;
     int target_sw_win = 0, target_swa_ring_cap = 0;
     int64_t target_swa_oldest = 0, draft_kv_oldest = 0, draft_kv_valid_from = 0;
+    KvBlockPool pool_{sizeof(uint64_t)};
     KvKeeper keeper;
 
     Engine(Shape shape, Policy policy, uint32_t seed = 1)
@@ -93,13 +101,24 @@ public:
     // ---- what KvKeeper needs of an engine
     size_t kv_range_bytes(int64_t rows, bool global, bool draft) const {
         auto part = [rows](int64_t cap, size_t row_bytes) { return static_cast<size_t>(std::min(rows, cap)) * row_bytes; };
-        return part(s.cap, s.target_row_bytes) + (draft && s.dflash ? part(s.dcap, s.draft_row_bytes) : 0) + (global ? part(rows, s.global_row_bytes) : 0);
+        const size_t n = part(s.cap, s.target_row_bytes) + (draft && s.dflash ? part(s.dcap, s.draft_row_bytes) : 0) + (global ? part(rows, s.global_row_bytes) : 0);
+        return (n + s.block_bytes - 1) / s.block_bytes * s.block_bytes;
     }
     std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
-        if (p.no_ram_every > 0 && ++saves_ % p.no_ram_every == 0) return nullptr;
+        ++saves_;
+        if (p.no_ram_every > 0 && saves_ % static_cast<uint64_t>(p.no_ram_every) == 0) {
+            pool_.release();
+            return nullptr;
+        }
         auto c = std::make_shared<Copy>();
         c->bytes = kv_range_bytes(rows, global, draft);
         c->all = all_copies_;
+        c->pool = &pool_;
+        c->number = saves_;
+        const size_t n = c->bytes / s.block_bytes, fresh = pool_.missing(n), blocks = pool_.total();
+        if (!pool_.take(n, c->blocks) || c->blocks.size() != n || pool_.total() != blocks + fresh) fail("wrong number of blocks for a copy");
+        for (auto& b : c->blocks) std::memcpy(b.get(), &c->number, sizeof c->number);
+        if (pool_.total() * s.block_bytes > keeper.budget) fail("more blocks than the budget allows");
         *all_copies_ += c->bytes;
         if (*all_copies_ > keeper.budget) fail("more host RAM than the budget while a copy is made");
         copied_out_ += c->bytes;
@@ -110,6 +129,9 @@ public:
     }
     void load_kv(const void* copy) {
         const Copy& c = *static_cast<const Copy*>(copy);
+        for (const auto& b : c.blocks) {
+            if (std::memcmp(b.get(), &c.number, sizeof c.number) != 0) fail("a block of a copy was given to another one");
+        }
         target_ = c.target;
         if (!c.draft.empty()) draft_ = c.draft;
         std::copy(c.global.begin(), c.global.end(), global_.begin());
@@ -232,7 +254,7 @@ private:
     std::mt19937 rng_;
     size_t copied_in_ = 0, copied_out_ = 0;
     std::shared_ptr<size_t> all_copies_ = std::make_shared<size_t>(0);
-    int saves_ = 0;
+    uint64_t saves_ = 0;
 
     void fail(const std::string& why) {
         ++errors;
