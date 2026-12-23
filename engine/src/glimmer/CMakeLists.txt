@@ -499,10 +499,20 @@ if(STRATA_BUILD_TESTS)
   set_target_properties(glimmer_kv_sim_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
+  add_executable(glimmer_vision_cpu_tests
+    tests/glimmer_vision_cpu_tests.cpp
+  )
+  target_include_directories(glimmer_vision_cpu_tests PRIVATE ${_glimmer_includes})
+  target_compile_options(glimmer_vision_cpu_tests PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
+  target_link_libraries(glimmer_vision_cpu_tests PRIVATE Threads::Threads)
+  set_target_properties(glimmer_vision_cpu_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
   add_test(NAME glimmer_selector_tests COMMAND glimmer_selector_tests)
   add_test(NAME glimmer_kv_sim_tests COMMAND glimmer_kv_sim_tests)
+  add_test(NAME glimmer_vision_cpu_tests COMMAND glimmer_vision_cpu_tests)
 endif()
 
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
