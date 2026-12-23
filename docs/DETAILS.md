@@ -650,7 +650,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 - `logit_bias` and token/bias pair lists work on CUDA, HIP and Metal engines, also with continuous batching (`--batch` / `--parallel`: each slot keeps its own bias) ([LOGIT_BIAS.md](LOGIT_BIAS.md)).
 - Stop strings (`stop`, `stop_sequences`), `temperature`, `top_p`, `top_k`, `min_p` and `seed` are honored per request.
   `seed: -1` (standard convention) draws a fresh seed for that request, also as a default in the config's `sampling` block;
-  no seed or 0 keeps the engine's own default (Muse Glimmer: 42 for every request, so the same request gets the same answer).
+  no seed or 0 keeps the engine's own default (Muse Glimmer: 42 for every request, so the same request usually gets the same answer).
   `top_k` keeps at most 64 candidates. Penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty`,
   `penalty_last_n`; llama.cpp's `repeat_penalty` and `repeat_last_n` work too) apply to every token the speculative check
   verifies, as if decoded one at a time, and make a request 1-11% slower because more drafts are rejected.
