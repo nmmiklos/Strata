@@ -1061,6 +1061,7 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
         }
+        if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_GEMM_PREFETCH"); e && *e) hip_wmma::detail::g_gemm_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
             e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
