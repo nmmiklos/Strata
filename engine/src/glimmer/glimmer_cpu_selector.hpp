@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace strata::glimmer {
@@ -71,7 +72,9 @@ inline void cpu_dflash_selector_chain(
     int rank,
     int vocab,
     const uint8_t* cand_cnt = nullptr, // [n_steps] or nullptr
-    int n_steps = 15) noexcept {
+    int n_steps = 15,
+    float draft_temp = 0.0f,           // > 0: sample the chain from softmax(score / draft_temp) and return those probabilities in out_cand_q
+    std::mt19937_64* rng = nullptr) noexcept {
     if (!out_ids || n_steps < 0) return;
 
     const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -142,6 +145,27 @@ inline void cpu_dflash_selector_chain(
             }
         }
 
+        // Sampled draft: x ~ q = softmax(score / draft_temp).  The verifier needs exactly this q (accept min(1, p/q), else the residual max(0, p - q)).
+        if (draft_temp > 0.0f && rng != nullptr && out_cand_q && win_valid && std::isfinite(best_v)) {
+            float q[16], z = 0.0f;
+            for (int c = 0; c < 16; ++c) {
+                q[c] = (real_cand[c] && !std::isnan(scores[c])) ? std::exp((scores[c] - best_v) / draft_temp) : 0.0f;
+                z += q[c];
+            }
+            float u = z * (static_cast<float>((*rng)() >> 40) * 0x1p-24f);
+            int pick = final_lane;
+            for (int c = 0; c < 16; ++c) {
+                if (q[c] <= 0.0f) continue;
+                pick = c;
+                if (u < q[c]) break;
+                u -= q[c];
+            }
+            for (int c = 0; c < 16; ++c) out_cand_q[r * 16 + c] = q[c] / z;
+            pred_id = cand[r * 16 + pick].id;
+            out_ids[r + 1] = pred_id;
+            continue;
+        }
+
         bool has_q = win_valid;
         if (!win_valid) {
             // Fallback: pick lowest-index valid candidate (matches GPU __ffs(real_mask) - 1).
@@ -181,10 +205,12 @@ inline void cpu_dflash_selector_chain15(
     int32_t anchor_id,
     int rank,
     int vocab,
-    const uint8_t* cand_cnt = nullptr) noexcept {
+    const uint8_t* cand_cnt = nullptr,
+    float draft_temp = 0.0f,
+    std::mt19937_64* rng = nullptr) noexcept {
     cpu_dflash_selector_chain<CandT>(
         h_sel_pred, h_sel_succ, cand, gate, out_ids, out_cand_q,
-        anchor_id, rank, vocab, cand_cnt, 15);
+        anchor_id, rank, vocab, cand_cnt, 15, draft_temp, rng);
 }
 
 // Lightweight stateful Host-RAM selector holding non-owning or owned BF16 tables.
@@ -227,10 +253,12 @@ public:
         int32_t* out_ids,
         float* out_cand_q,
         int32_t anchor_id,
-        const uint8_t* cand_cnt = nullptr) const noexcept {
+        const uint8_t* cand_cnt = nullptr,
+        float draft_temp = 0.0f,
+        std::mt19937_64* rng = nullptr) const noexcept {
         cpu_dflash_selector_chain15<CandT>(
             pred_, succ_, cand, gate, out_ids, out_cand_q,
-            anchor_id, rank_, vocab_, cand_cnt);
+            anchor_id, rank_, vocab_, cand_cnt, draft_temp, rng);
     }
 
 private:

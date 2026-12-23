@@ -700,6 +700,11 @@ struct GlimmerEngine::Impl {
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
     bool use_ze_spec = false;
+    // Requests with a temperature sample their DFlash drafts from softmax(score / (factor x temperature)) and hand those probabilities to the
+    // verifier, whose accept / residual step is exact for any proposal. Host selector and Leviathan mode only. GLIMMER_DRAFT_TEMP=0: arg-max drafts.
+    float draft_temp_factor = 0.7f;
+    float draft_temp = 0.0f;       // set per request
+    std::mt19937_64 draft_rng;     // independent of the verifier's generator
     int draft_offer_k = 15;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
@@ -1077,6 +1082,7 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
         }
+        if (const char* e = std::getenv("GLIMMER_DRAFT_TEMP"); e && *e) draft_temp_factor = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 4.0f);
         if (const char* e = std::getenv("GLIMMER_DECODE_ATTN"); e && *e) {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
         }
@@ -3802,7 +3808,7 @@ struct GlimmerEngine::Impl {
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
                 h_df_ids_sel.get(), h_df_cand_q_sel.get(),
-                anchor_id, h_df_cand_cnt.get());
+                anchor_id, h_df_cand_cnt.get(), draft_temp, &draft_rng);
 
             const int td = model.num_gpus - 1;
             auto& tw = ws[td];
@@ -5246,6 +5252,8 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     const uint64_t ze_seed = opts.seed ? opts.seed : 42ULL;
+    impl_->draft_temp = (opts.temperature > 0.0f && !impl_->use_ze_spec) ? impl_->draft_temp_factor * opts.temperature : 0.0f;
+    impl_->draft_rng.seed(ze_seed ^ 0x9E3779B97F4A7C15ULL);
     int32_t tok = 0;
     if (greedy_fast) {
         tok = impl_->read_argmax_one();
