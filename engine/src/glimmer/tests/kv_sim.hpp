@@ -174,6 +174,8 @@ public:
         o.cached = plan.cached;
         o.read = n - plan.cached;
         if (plan.cached == 0) kv_corrupted = false;                          // as in generate(): nothing old is read
+        for (const auto& c : keeper.checkpoints)
+            if (c.pos > plan.cached) fail("a copy reaches to row " + std::to_string(c.pos) + ", the caches only to " + std::to_string(plan.cached));
         if (kv_corrupted || kv_valid_end != plan.cached) fail("the caches are not marked as valid up to row " + std::to_string(plan.cached));
         if (o.parked_out && !o.parked_in && plan.cached >= o.held) fail("a conversation that goes on was copied to host RAM");
         for (int i = 0; i < plan.cached; ++i)
@@ -275,6 +277,8 @@ private:
             x ^= x >> 29;
             h[i] = x == kJunk ? x + 1 : x;
         }
+        for (const auto& im : q.images)              // a picture's rows come from the whole picture: two that begin with the same ids share none
+            for (int i = im.first; i < im.second; ++i) h[static_cast<size_t>(i)] = (h[static_cast<size_t>(im.second) - 1] ^ static_cast<uint32_t>(i)) * 1099511628211ull | 4096;
         return h;
     }
 

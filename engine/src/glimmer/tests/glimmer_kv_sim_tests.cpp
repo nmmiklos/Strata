@@ -27,7 +27,8 @@ static Totals fuzz(const Shape& s, Policy p, int sessions, int requests, uint32_
                 if (what == 0) { c.ids.push_back(kEot); c.ids.push_back(kStart); c.ids.push_back(kUser); }
                 else if (what == 1 && p.verify_best) {               // an image: its rows must not be split
                     const int from = static_cast<int>(c.ids.size()), len = pick(2, 3 * s.chunk), id = pick(0, 2);  // longer than the ring's slack
-                    for (int i = 0; i < len; ++i) c.ids.push_back(1000 + id * 100 + i);
+                    for (int i = 0; i + 1 < len; ++i) c.ids.push_back(1000 + id * 100 + i);
+                    c.ids.push_back(5000 + id * 100 + len);          // two pictures may begin with the same ids, but never have all of them in common
                     c.images.push_back({from, from + len});
                 } else c.ids.push_back(pick(1, 2));                   // few different words: accidental common starts
             }

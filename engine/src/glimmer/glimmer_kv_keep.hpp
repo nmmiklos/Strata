@@ -94,15 +94,15 @@ inline ResumePlan plan_resume(int matched, const SwaRing& live, int64_t live_dra
     return best;
 }
 
-// The token list is about to change from `matched` on. A checkpoint that reaches further is cut back to `matched` while its ring still covers that
-// window, and dropped otherwise. Call it with the unclamped match, before the first new row is written.
-inline void trim_checkpoints(std::vector<KvCheckpoint>& list, int64_t matched, int window, int cap) {
+// The caches are about to be cut back to `rows` rows and written from there on. A checkpoint that reaches further is cut back, too, while its ring still
+// covers that window, and dropped otherwise.
+inline void trim_checkpoints(std::vector<KvCheckpoint>& list, int64_t rows, int window, int cap) {
     std::vector<KvCheckpoint> kept;
     for (KvCheckpoint c : list) {
-        if (c.pos > matched) {
-            if (matched <= 0 || !swa_can_resume({window, cap, c.target_oldest}, matched)) continue;
-            c.pos = matched;
-            c.draft_floor = std::min(c.draft_floor, matched);
+        if (c.pos > rows) {
+            if (rows <= 0 || !swa_can_resume({window, cap, c.target_oldest}, rows)) continue;
+            c.pos = rows;
+            c.draft_floor = std::min(c.draft_floor, rows);
         }
         if (!kept.empty() && kept.back().pos == c.pos) { // two copies cut back to the same place: one is enough
             c.kind = kept.back().kind = std::max(c.kind, kept.back().kind);
@@ -286,7 +286,7 @@ public:
             r.copy = from.pos;
         }
         const bool any = r.plan.cached > 0;
-        trim_checkpoints(checkpoints, any && r.matched >= min_gain ? r.matched : 0, c.target_sw_win, c.target_swa_ring_cap);
+        trim_checkpoints(checkpoints, r.plan.cached >= min_gain ? r.plan.cached : 0, c.target_sw_win, c.target_swa_ring_cap);
         c.target_swa_oldest = any ? r.plan.target_oldest : 0;
         c.draft_kv_oldest = c.draft_kv_valid_from = any ? r.plan.draft_floor : 0;
         c.cached_prompt.resize(static_cast<size_t>(r.plan.cached));

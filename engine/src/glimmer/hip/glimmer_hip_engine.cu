@@ -730,7 +730,7 @@ struct GlimmerEngine::Impl {
     const int32_t* tree_of_pass = nullptr;   // d_tree while a pass with a tree is recorded or run
     PinnedBuf<int32_t> h_tree;
     hip_da::RowCache* d_row_caches = nullptr;  // K and V of all layers, then the taps
-    int n_row_caches = 0;
+    int n_row_caches = 0, kv_row_blocks = 0;   // kv_row_blocks: thread groups per K or V row
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -3749,6 +3749,8 @@ struct GlimmerEngine::Impl {
             const bool full = cfg.sw_pattern[i++ / 2] == 0;
             caches.push_back({static_cast<uint32_t*>(p), static_cast<int>(bytes / 4), full ? 0 : target_swa_ring_cap});
         });
+        kv_row_blocks = 0;
+        for (const auto& c : caches) kv_row_blocks = std::max(kv_row_blocks, (c.words + 255) / 256);
         caches.push_back({reinterpret_cast<uint32_t*>(w.taps), 5 * cfg.n_embd, 0});
         n_row_caches = static_cast<int>(caches.size());
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
@@ -3765,7 +3767,7 @@ struct GlimmerEngine::Impl {
         if (!moved) return;
         auto& w = ws[0];
         const auto caches = static_cast<unsigned>(n_row_caches - 1), blocks = static_cast<unsigned>((5 * model.cfg.n_embd + 255) / 256);
-        hip_da::k_keep_rows<<<caches, 256, 0, w.stream>>>(d_row_caches, keep, pos0);
+        hip_da::k_keep_rows<<<dim3(caches, static_cast<unsigned>(kv_row_blocks)), 256, 0, w.stream>>>(d_row_caches, keep, pos0);
         hip_da::k_keep_rows<<<dim3(1, blocks), 256, 0, w.stream>>>(d_row_caches + caches, keep, 0);
     }
 
