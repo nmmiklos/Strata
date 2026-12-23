@@ -71,6 +71,11 @@ class TagTable(unittest.TestCase):
         tags["ab"] = tags.pop("ab")
         self.assertEqual(fe._mark("abc", tags), "\U000F0E11")
 
+    def test_a_tag_that_starts_inside_a_failed_match(self):
+        tags = {"aab": "\U000F0E10"}
+        self.assertTrue(fe._has_tag("aaab", tags))
+        self.assertEqual(fe._mark("aaab", tags), "a\U000F0E10")
+
     def test_a_tag_that_holds_a_mark(self):
         tags = fe.literal_tags(["abc", "\U000F0E10x"])
         self.assertEqual(fe._mark("abcx", tags), naive_mark("abcx", tags))
