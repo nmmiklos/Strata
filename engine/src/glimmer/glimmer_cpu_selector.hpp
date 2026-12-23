@@ -145,22 +145,24 @@ inline void cpu_dflash_selector_chain(
             }
         }
 
-        // Sampled draft: x ~ q = softmax(score / draft_temp).  The verifier needs exactly this q (accept min(1, p/q), else the residual max(0, p - q)).
+        // Sampled draft: x ~ q = softmax(score / draft_temp).  The verifier needs exactly this q (accept min(1, p/q), else the residual max(0, p - q)),
+        // so q is rounded to the grid of the 24-bit random number first: each candidate gets a whole number of its 2^24 values.
         if (draft_temp > 0.0f && rng != nullptr && out_cand_q && win_valid && std::isfinite(best_v)) {
-            float q[16], z = 0.0f;
+            double weight[16], total = 0.0;
             for (int c = 0; c < 16; ++c) {
-                q[c] = (real_cand[c] && !std::isnan(scores[c])) ? std::exp((scores[c] - best_v) / draft_temp) : 0.0f;
-                z += q[c];
+                weight[c] = (real_cand[c] && !std::isnan(scores[c])) ? std::exp((scores[c] - best_v) / draft_temp) : 0.0f;
+                total += weight[c];
             }
-            float u = z * (static_cast<float>((*rng)() >> 40) * 0x1p-24f);
+            const uint32_t u = static_cast<uint32_t>((*rng)() >> 40);
             int pick = final_lane;
-            for (int c = 0; c < 16; ++c) {
-                if (q[c] <= 0.0f) continue;
-                pick = c;
-                if (u < q[c]) break;
-                u -= q[c];
+            double sum = 0.0;
+            for (uint32_t c = 0, from = 0; c < 16; ++c) {
+                sum += weight[c];
+                const uint32_t to = static_cast<uint32_t>(sum / total * 0x1p24 + 0.5);   // 2^24 after the last candidate
+                if (from <= u && u < to) pick = static_cast<int>(c);
+                out_cand_q[r * 16 + static_cast<int>(c)] = static_cast<float>(to - from) * 0x1p-24f;
+                from = to;
             }
-            for (int c = 0; c < 16; ++c) out_cand_q[r * 16 + c] = q[c] / z;
             pred_id = cand[r * 16 + pick].id;
             out_ids[r + 1] = pred_id;
             continue;

@@ -90,10 +90,12 @@ void test_probabilities_belong_to_the_draft(Fixture& f) {
             float sum = 0.0f, drafted = 0.0f;
             for (int c = 0; c < kCands; ++c) {
                 sum += q[r * kCands + c];
+                const float grid = q[r * kCands + c] * 0x1p24f;
+                check(grid == std::floor(grid), "a probability is not a whole number of the random number's 2^24 values");
                 if (c >= f.count[r]) check(q[r * kCands + c] == 0.0f, "a candidate beyond the count has a probability");
                 else if (f.cand[r * kCands + c].id == ids[r + 1]) drafted = q[r * kCands + c];
             }
-            check(std::abs(sum - 1.0f) < 1e-5f, "the probabilities of a step do not add up to 1");
+            check(sum == 1.0f, "the probabilities of a step do not add up to exactly 1");
             check(drafted > 0.0f, "the drafted token has no probability");
         }
         f.draft(anchor, 0.0f, max_ids, max_q);      // arg-max drafts
@@ -105,6 +107,18 @@ void test_probabilities_belong_to_the_draft(Fixture& f) {
             check(cold_ids[r + 1] == max_ids[r + 1], "a temperature near 0 does not give the arg-max draft");
         }
     }
+}
+
+void test_the_temperature_divides_the_scores() {
+    Fixture f;
+    f.count[0] = 2;                                 // the first step without the tables: only the drafter's scores count
+    f.cand[0] = {0.0f, 1};
+    f.cand[1] = {0.5f * std::log(3.0f), 2};
+    std::fill(f.gate.begin(), f.gate.end(), 0.0f);
+    std::vector<int32_t> ids;
+    std::vector<float> q;
+    f.draft(0, 0.5f, ids, q);
+    check(std::abs(q[0] - 0.25f) < 1e-6f && std::abs(q[1] - 0.75f) < 1e-6f, "scores 0 and log(3)/2 at temperature 0.5 do not give 1/4 and 3/4");
 }
 
 void test_tokens_follow_the_probabilities(Fixture& f) {
@@ -167,6 +181,7 @@ void test_verified_tokens_follow_the_model(Fixture& f) {
 int main() {
     Fixture f;
     test_probabilities_belong_to_the_draft(f);
+    test_the_temperature_divides_the_scores();
     test_tokens_follow_the_probabilities(f);
     test_verified_tokens_follow_the_model(f);
     std::printf(failures ? "%d checks failed\n" : "all selector tests passed\n", failures);
