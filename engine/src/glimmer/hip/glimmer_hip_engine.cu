@@ -154,6 +154,21 @@ struct PinnedBuf {
         count_ = count;
     }
 
+    // For memory the engine can do without: false when there is none left.
+    bool try_alloc(size_t count, unsigned flags = cudaHostAllocPortable) {
+        reset();
+        T* p = nullptr;
+        const cudaError_t err = cudaHostAlloc(&p, count * sizeof(T), flags);
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        GLIMMER_CUDA_CHECK(err);
+        ptr = p;
+        count_ = count;
+        return true;
+    }
+
     void reset() {
         if (ptr) {
             cudaFreeHost(ptr);
@@ -946,8 +961,8 @@ struct GlimmerEngine::Impl {
     }
 
     // The copies go through this pinned buffer, never straight between the card and ordinary memory. For a direct copy HIP registers the ordinary memory
-    // with the card, and pieces of it stay registered. When Linux frees registered memory or swaps it out, the driver stops all queues of the process
-    // for a while: about 5 ms per copy, and longer when Linux needs memory, because it swaps out idle memory like these copies first.
+    // with the card, and when registered memory is freed or swapped out, the Linux driver stops all queues of the process for a while. Measured on an
+    // RX 9070 XT in a growing conversation: 5 ms of stopped queues per reply with direct copies, none with this buffer.
     static constexpr size_t kKvStageHalf = 4u << 20;
     PinnedBuf<uint8_t> h_kv_stage;
     CudaEventGuard ev_kv_stage[2];
@@ -956,7 +971,6 @@ struct GlimmerEngine::Impl {
         std::vector<CardRange> ranges;
         for_each_kv_range(h.rows, h.global, h.draft, [&](void* at, size_t bytes) { ranges.push_back({at, bytes}); });
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        if (!h_kv_stage) h_kv_stage.alloc(2 * kKvStageHalf);
         for (auto& ev : ev_kv_stage) {
             if (!ev) ev.create(0);
         }
@@ -983,6 +997,8 @@ struct GlimmerEngine::Impl {
         h->draft = draft;
         h->data.reset(new (std::nothrow) uint8_t[need]);
         if (!h->data) return nullptr;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (!h_kv_stage && !h_kv_stage.try_alloc(2 * kKvStageHalf)) return nullptr;  // kept until the end, so load_kv() always has it
         copy_kv(*h, false);
         return h;
     }
