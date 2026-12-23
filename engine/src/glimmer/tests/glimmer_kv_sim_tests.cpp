@@ -218,11 +218,24 @@ static bool lists_by_hand() {
     ok = ok && is(run(190, {head, turn}, {}, 0, 200), {head, turn});                          // a new head that does not fit: the old one is still the head
     ok = ok && is(run(500, {head, turn}, {}, 0, 200), {{40, Kind::PromptEnd, 40}, {60, Kind::PromptEnd, 120}, {80, Kind::Head, 200}});
     ok = ok && is(run(170, {head}, {}, 8, 130), {head, {80, Kind::PromptEnd, 130}}) && is(run(169, {head}, {}, 8, 130), {head});     // fits exactly, one byte short
-    const KvKeeper k = run(700, {head}, {{200, 220}, {190, 220}, {210, 220}}, 8, 100);        // one parked conversation has to go: the one not used for longest
-    ok = ok && is(k, {head, {80, Kind::PromptEnd, 100}}) && k.parked.size() == 2 && k.parked[0].ids.size() == 190 && k.parked[1].ids.size() == 210;
-    for (const bool oldest : {false, true}) {       // ... or the first one whose start was borrowed
-        const KvKeeper b = run(700, {head}, {{200, 220, 0, oldest}, {190, 220, 0, true}, {210, 220, 0, true}}, 8, 100);
-        ok = ok && is(b, {head, {80, Kind::PromptEnd, 100}}) && b.parked.size() == 2 && b.parked[0].ids.size() == (oldest ? 190u : 200u) && b.parked[1].ids.size() == 210;
+    // One of three parked conversations has to go: the shortest of the one not used for longest (the first) and all whose start was borrowed (true). The last list is an old session, a
+    // main conversation next to a second one, and a sub-agent that has ended.
+    using Three = std::vector<std::pair<size_t, bool>>;
+    for (const auto& [three, gone] : std::vector<std::pair<Three, int>>{{{{200, false}, {190, false}, {210, false}}, 0},
+                                                                        {{{200, false}, {180, false}, {190, true}}, 2},
+                                                                        {{{200, false}, {210, true}, {220, true}}, 0},
+                                                                        {{{200, true}, {190, true}, {210, false}}, 1},
+                                                                        {{{200, false}, {200, true}, {210, false}}, 1},      // of the same length: the borrowed one
+                                                                        {{{210, false}, {200, true}, {200, true}}, 1},       // and of two of those the older one
+                                                                        {{{200, true}, {200, true}, {210, false}}, 0},
+                                                                        {{{100, false}, {230, true}, {40, true}}, 2}}) {
+        std::vector<Talk> talks;
+        for (const auto& [tokens, borrowed] : three) talks.push_back({tokens, 220 + talks.size(), 0, borrowed});
+        const KvKeeper k = run(700, {head}, talks, 8, 100);
+        talks.erase(talks.begin() + gone);
+        ok = ok && is(k, {head, {80, Kind::PromptEnd, 100}}) && std::equal(k.parked.begin(), k.parked.end(), talks.begin(), talks.end(), [](const ParkedConversation& a, const Talk& b) {
+                 return a.row_bytes == b.bytes;
+             });
     }
     // What goes first saves the fewest tokens per byte: the copy at 20 (20 tokens for 100 bytes), then half of the 100 tokens of the parked conversation, then the copy at 60 (60, now that
     // nothing is below it).
@@ -306,6 +319,34 @@ static bool parking_by_hand() {
             ok = ok && what == 2 && k.bytes() == 100 && head.expired();
         }
     }
+    for (const int at : {0, 1, 2}) {                // Room for the live conversation while the one at this place is fetched: that one stays, although its start was borrowed, too.
+        Cache c;
+        KvKeeper k;
+        k.min_gain = k.min_loss = 1;
+        k.prepare(c, ids, false, nullptr);
+        c.cached_prompt = ids; c.kv_valid_end = 80; c.next = 200;
+        auto parked = [](size_t tokens, int32_t id, bool borrowed) {
+            ParkedConversation e;
+            e.ids.assign(tokens, id); e.row_bytes = 100; e.target_oldest = static_cast<int64_t>(tokens) - 24; e.borrowed = borrowed;
+            return e;
+        };
+        k.parked = {parked(120, 4, false), parked(110, 6, true)};
+        k.parked.insert(k.parked.begin() + at, parked(90, 3, true));
+        k.budget = 3 * 100 + 200 - 1;
+        std::vector<int32_t> more(90, 3);
+        more.push_back(2);
+        const KvPrepared r = k.prepare(c, more, true, nullptr);
+        ok = ok && r.fetched == 90 && r.parked == 80 && k.parked.size() == 2 && k.parked[0].ids.size() == 120 && k.parked[1].ids.size() == 80;
+    }
+    {   // An empty prompt has nothing in common with the live conversation, which is parked as usual. (The engine never asks for one.)
+        Cache c;
+        KvKeeper k;
+        k.min_gain = k.min_loss = 1;
+        k.prepare(c, ids, false, nullptr);
+        c.cached_prompt = ids; c.cached_prompt.resize(85, 2); c.kv_valid_end = 85; c.next = 200;
+        const KvPrepared r = k.prepare(c, {}, true, nullptr);
+        ok = ok && r.matched == 0 && r.plan.cached == 0 && r.parked == 85 && k.parked.size() == 1 && c.cached_prompt.empty() && k.comes_back();
+    }
     return ok;
 }
 
@@ -366,7 +407,10 @@ static bool learns_from_prompts(const Shape& s, const Policy& p) {
         other[2] = 8;
         const auto first = with(head, {&message}), next = with(first, {&think, &answer, &message}), more = with(next, {&think, &answer, &message, &think, &think});
         ok = ok && ask(e, first) && !ask(e, next) && !ask(e, with(head, {&other}));
-        ok = ok && !ask(e, more, 100) && !ask(e, more) && e.errors == 0;
+        ok = ok && !ask(e, more, 100) && !ask(e, more);
+        // The first message is shared, and then only the start of the next one, which somebody else sends now: the same conversation has gone back.
+        const std::vector<int32_t> result = {s.start_id, 3, 6, 6, 6, 6, s.eot_id};
+        ok = ok && !ask(e, with(head, {&message, &result})) && ask(e, with(head, {&message, &message})) && e.errors == 0;
     }
     return ok;
 }
@@ -492,7 +536,7 @@ static bool same_system_prompt(const Shape& small, Policy p) {
             add(ids, size);
             return ids;
         };
-        auto goes_on = [&](std::vector<int32_t>& ids, int n) {                 // with n new tokens after its reply. Is everything before them still there?
+        auto goes_on = [&](Engine& e, std::vector<int32_t>& ids, int n) {      // with n new tokens after its reply. Is everything before them still there?
             const int there = static_cast<int>(ids.size()) + 99;
             ids.insert(ids.end(), 100, 5);
             add(ids, n);
@@ -506,10 +550,20 @@ static bool same_system_prompt(const Shape& small, Policy p) {
             std::vector<int32_t> ids = system;
             add(ids, 17000);
             ok = ok && ask(e, ids, 100).cached >= (agent > 0 ? static_cast<int>(system.size()) : 0);
-            for (int step = 0; step < 4; ++step) ok = ok && goes_on(ids, 3000);
-            ok = ok && goes_on(works, 500);
+            for (int step = 0; step < 4; ++step) ok = ok && goes_on(e, ids, 3000);
+            ok = ok && goes_on(e, works, 500);
         }
-        ok = ok && goes_on(waits, 200) && e.errors == 0;
+        ok = ok && goes_on(e, waits, 200) && e.errors == 0;
+        // Three old sessions, then a long one and a second one with the same system prompt, which borrows the start of the long one. That one has not ended: an old one goes, they are shorter.
+        Engine f(s, all);
+        for (int i = 0; i < 3; ++i) ask(f, start(800, 49200), 100);
+        std::vector<int32_t> first = start(9000, 106000), second(first.begin(), first.begin() + 9002);
+        ask(f, first, 100);
+        ask(f, start(800, 4200), 100);
+        add(second, 9000);
+        ok = ok && ask(f, second, 100).cached >= 9002;
+        ask(f, start(800, 19200), 100);
+        ok = ok && goes_on(f, first, 40) && f.errors == 0;
     }
     p.keep.min_loss = 20;                           // it stays if the new one uses less than half of it and at least this many tokens would be lost
     for (const auto& [shared, size, stays] : std::vector<std::tuple<int, int, bool>>{{10, 29, false}, {10, 30, true}, {30, 60, false}, {30, 62, true}}) {
@@ -523,6 +577,21 @@ static bool same_system_prompt(const Shape& small, Policy p) {
         ask(e, a, 1);
         ask(e, {7, 7, 7}, 1);
         ok = ok && ask(e, b, 1).cached == shared && e.keeper.parked.size() == (stays ? 1u : 0u) && e.errors == 0;
+    }
+    {   // A short one can be used without any of its ring copies. It is marked all the same.
+        p.keep.min_loss = 10;
+        Engine e(small, p);
+        std::vector<int32_t> a(9, 1);
+        a.front() = small.start_id;
+        a.push_back(small.eot_id);
+        std::vector<int32_t> b = a;
+        a.resize(22, 2);
+        b.resize(22, 3);
+        ask(e, a, 1);
+        ask(e, {7, 7, 7}, 1);
+        ok = ok && e.keeper.parked.size() == 1;
+        if (ok) e.keeper.parked[0].checkpoints.clear();
+        ok = ok && ask(e, b, 1).cached == 10 && e.keeper.parked.size() == 1 && e.keeper.parked[0].borrowed && e.errors == 0;
     }
     return ok;
 }

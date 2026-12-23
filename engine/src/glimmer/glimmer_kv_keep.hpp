@@ -7,7 +7,8 @@
 //   checkpoints  the rings of the live conversation at places a prompt comes back to: the end of the last prompts, the start of the last user turns and
 //                the end of the system prompt
 //   parked       all rows of a conversation that another one displaced, for example a title request or a sub-agent. A new conversation with the same
-//                system prompt only borrows the start of a parked one, which stays, but is the first to go when the host RAM is full
+//                system prompt only borrows the start of a parked one, which stays. When a whole one has to go, it is the shortest of these and the one
+//                not used for longest
 // A missing copy only costs the time it would have saved, but a wrong row would be a wrong answer. So everything that decides which rows may be read is
 // in this file, without any device code, and glimmer_kv_sim_tests drives the same class with caches that know which token each of their rows belongs to.
 
@@ -198,7 +199,7 @@ struct ParkedConversation {
     std::shared_ptr<void> rows;            // rows [0, ids.size()) of the global layers, and all rings
     size_t row_bytes = 0;
     int last_prompt = 0;                   // tokens of its last prompt; the rest is a reply
-    bool borrowed = false;                 // a new conversation has taken over its start: this one has probably ended, like a sub-agent before the next one
+    bool borrowed = false;                 // a new conversation has taken over its start: this one may have ended, like a sub-agent before the next one
 };
 
 inline int shared_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
@@ -263,6 +264,7 @@ public:
     template <class Cache>
     KvPrepared prepare(Cache& c, const std::vector<int32_t>& ids, bool reuse, const std::function<int(int)>& clamp_fn) {
         KvPrepared r;
+        reuse = reuse && !ids.empty();                            // an empty prompt has nothing in common with any other
         auto plan_live = [&] {
             r.matched = (c.kv_corrupted || !reuse) ? 0 : std::min(shared_prefix(c.cached_prompt, ids), static_cast<int>(ids.size()) - 1);
             r.plan = plan_resume(r.matched, {c.target_sw_win, c.target_swa_ring_cap, c.target_swa_oldest},
@@ -360,8 +362,9 @@ private:
     KvCheckpoint needed_;   // while prepare() makes room: the copy it goes on from
 
     // Makes room for `need` more bytes. A checkpoint takes as much host RAM as the rows of a conversation of 40,000 tokens, so what goes first is
-    // whatever saves the least reading per byte: a checkpoint of any conversation, or one parked conversation: the first one whose start was borrowed,
-    // otherwise the one that was not used for longest. That one may never come back, so its tokens count half. The start of a user turn counts while prompts
+    // whatever saves the least reading per byte: a checkpoint of any conversation, or one parked conversation. That is the one not used for longest or one
+    // whose start was borrowed: a sub-agent that has ended, but maybe also the main conversation next to a second one. Nobody knows which of them comes back,
+    // so it is the shortest, which costs the least reading. It may never come back, so its tokens count half. The start of a user turn counts while prompts
     // come back to one. parked[keep] is about to be fetched and stays, and so does needed_; when both fit next to `need`, so does the result. `live`: the
     // rings of the live conversation as they are now, which the new copy is made from.
     void make_room(size_t need, int& keep, const SwaRing& live) {
@@ -380,10 +383,8 @@ private:
             for (ParkedConversation& e : parked) look(e.checkpoints, e.target_oldest);
             look(checkpoints, live.oldest);
             size_t old = keep == 0 ? 1 : 0;
-            for (size_t i = old; i < parked.size(); ++i) {
-                if (!parked[i].borrowed || static_cast<int>(i) == keep) continue;
-                old = i;
-                break;
+            for (size_t i = parked.size(); i-- > 0;) {           // from the newest one on: of two borrowed ones of the same length the older one goes
+                if (parked[i].borrowed && static_cast<int>(i) != keep && parked[i].ids.size() <= parked[old].ids.size()) old = i;
             }
             if (old < parked.size()) {
                 size_t all = parked[old].row_bytes;
