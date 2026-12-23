@@ -4,8 +4,8 @@
 // A verify pass has 16 rows. A chain spends them on one guess of 15 tokens, and most rounds end after a few. A tree spends them where the text may branch.
 //
 // The target draws its token with an exponential race: argmin E(seed, position, token) / p(token) with E ~ Exp(1) (k_verify_exp_race, arXiv 2612.25280). That is an
-// exact draw from p, and E does not depend on any draft. So the drafter may look at E: a candidate with a small E / q probably wins. The text is the same for every
-// tree and for no tree at all; a good tree only gives more of it per pass.
+// exact draw from p, and E does not depend on any draft. So the drafter may look at E: a candidate with a small E / q probably wins. Which token is drawn does not depend
+// on the tree, except through rounding: p differs a little with the layout of the pass, so equal seeds give equal texts for about 100 tokens, with chains as with trees.
 //
 // Row 0 is the last token of the text, a parent comes before its children. Row r goes to cache row pos + r and stands at position pos + depth[r].
 
