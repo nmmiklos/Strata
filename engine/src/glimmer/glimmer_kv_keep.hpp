@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -409,5 +410,50 @@ private:
         return c.kv_valid_end;
     }
 };
+
+// One long copy between `ranges` on the card, one after the other, and `host`, through a small pinned buffer: `stage` has two halves of `half` bytes, and
+// the card works on one while the host works on the other.
+//     card(void* at, uint8_t* stage, size_t bytes)   starts a copy between the card and the stage without waiting for it
+//     mark(int h)                                    called when all copies of half h have been started
+//     wait(int h)                                    returns when the copies before the last mark(h) are done
+// The last copies to the card may still run when this returns.
+struct CardRange {
+    void* at = nullptr;
+    size_t bytes = 0;
+};
+
+template <class Card, class Mark, class Wait>
+void copy_through_stage(const std::vector<CardRange>& ranges, uint8_t* host, bool to_card, uint8_t* stage, size_t half, Card&& card, Mark&& mark, Wait&& wait) {
+    size_t total = 0, range = 0, done = 0;  // the card's side has been started up to byte `done` of ranges[range]
+    for (const CardRange& r : ranges) total += r.bytes;
+    const size_t parts = (total + half - 1) / half;
+    auto size = [&](size_t part) { return std::min(half, total - part * half); };
+    auto start = [&](size_t part) {
+        uint8_t* at = stage + (part & 1) * half;
+        for (size_t left = size(part); left > 0;) {
+            const size_t n = std::min(left, ranges[range].bytes - done);
+            if (n > 0) card(static_cast<uint8_t*>(ranges[range].at) + done, at, n);
+            at += n;
+            left -= n;
+            done += n;
+            if (done == ranges[range].bytes) ++range, done = 0;
+        }
+        mark(static_cast<int>(part & 1));
+    };
+    if (to_card) {
+        for (size_t part = 0; part < parts; ++part) {
+            if (part >= 2) wait(static_cast<int>(part & 1));
+            std::memcpy(stage + (part & 1) * half, host + part * half, size(part));
+            start(part);
+        }
+        return;
+    }
+    for (size_t part = 0; part <= parts; ++part) {  // the card fills one half while the host empties the one before
+        if (part < parts) start(part);
+        if (part == 0) continue;
+        wait(static_cast<int>((part - 1) & 1));
+        std::memcpy(host + (part - 1) * half, stage + ((part - 1) & 1) * half, size(part - 1));
+    }
+}
 
 } // namespace strata::glimmer

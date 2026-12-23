@@ -226,6 +226,51 @@ static bool caches_lost(const Shape& s, const Policy& p) {
     return ok;
 }
 
+// copy_through_stage() with a card that works at once, or as late as it may: only when somebody waits for it. Either way every byte has to arrive, which it
+// does not if one side uses a half that the other side still needs.
+static bool staged_copies() {
+    std::mt19937 rng(20261223);
+    auto noise = [&](size_t n) {
+        std::vector<uint8_t> v(n);
+        for (uint8_t& b : v) b = static_cast<uint8_t>(rng());
+        return v;
+    };
+    for (int round = 0; round < 20000; ++round) {
+        const size_t half = 1 + rng() % 40;
+        std::vector<std::vector<uint8_t>> caches(rng() % 7);
+        std::vector<uint8_t> bytes;
+        for (auto& c : caches) {
+            c = noise(rng() % 90);
+            bytes.insert(bytes.end(), c.begin(), c.end());
+        }
+        for (const int mode : {0, 1, 2, 3}) {
+            const bool to_card = mode & 1, late = mode & 2;
+            std::vector<uint8_t> stage = noise(2 * half), host = to_card ? bytes : noise(bytes.size());
+            auto card = caches;
+            std::vector<CardRange> ranges;
+            for (auto& c : card) {
+                if (to_card) c = noise(c.size());
+                ranges.push_back({c.data(), c.size()});
+            }
+            std::vector<std::function<void()>> work;  // what the card has been asked to do
+            size_t worked = 0, marks[2] = {};
+            auto work_to = [&](size_t n) {
+                while (worked < n) work[worked++]();
+            };
+            copy_through_stage(
+                ranges, host.data(), to_card, stage.data(), half,
+                [&](void* at, uint8_t* s, size_t n) {
+                    work.push_back([=] { to_card ? std::memcpy(at, s, n) : std::memcpy(s, at, n); });
+                    if (!late) work_to(work.size());
+                },
+                [&](int h) { marks[h] = work.size(); }, [&](int h) { work_to(marks[h]); });
+            work_to(work.size());
+            if (host != bytes || card != caches) return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     Shape small;                                    // the engine's proportions, about a hundred times smaller: the drafter's ring has the least room
     small.window = 16; small.chunk = 8; small.cap = 24;
@@ -289,6 +334,11 @@ int main() {
         const bool ok = caches_lost(small, full);
         bad += !ok;
         std::printf("[%s] lost caches and rows without a prompt: a parked conversation comes back, nothing of the lost one is used\n", ok ? "PASS" : "FAIL");
+    }
+    {
+        const bool ok = staged_copies();
+        bad += !ok;
+        std::printf("[%s] copies through two pinned halves: every byte arrives, with a fast card and with one that works as late as it may\n", ok ? "PASS" : "FAIL");
     }
     auto broken = [&](const char* name, bool Policy::*flag) {
         Policy p = full;

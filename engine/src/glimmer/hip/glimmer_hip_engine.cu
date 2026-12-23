@@ -945,6 +945,34 @@ struct GlimmerEngine::Impl {
         return n;
     }
 
+    // The copies go through this pinned buffer, never straight between the card and ordinary memory. For a direct copy HIP registers the ordinary memory
+    // with the card, and pieces of it stay registered. When Linux frees registered memory or swaps it out, the driver stops all queues of the process
+    // for a while: about 5 ms per copy, and longer when Linux needs memory, because it swaps out idle memory like these copies first.
+    static constexpr size_t kKvStageHalf = 4u << 20;
+    PinnedBuf<uint8_t> h_kv_stage;
+    CudaEventGuard ev_kv_stage[2];
+
+    void copy_kv(const KvBytes& h, bool to_card) {
+        std::vector<CardRange> ranges;
+        for_each_kv_range(h.rows, h.global, h.draft, [&](void* at, size_t bytes) { ranges.push_back({at, bytes}); });
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (!h_kv_stage) h_kv_stage.alloc(2 * kKvStageHalf);
+        for (auto& ev : ev_kv_stage) {
+            if (!ev) ev.create(0);
+        }
+        cudaStream_t stream = ws[0].stream;
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+        copy_through_stage(
+            ranges, h.data.get(), to_card, h_kv_stage.get(), kKvStageHalf,
+            [&](void* at, uint8_t* stage, size_t bytes) {
+                GLIMMER_CUDA_CHECK(to_card ? cudaMemcpyAsync(at, stage, bytes, cudaMemcpyHostToDevice, stream)
+                                           : cudaMemcpyAsync(stage, at, bytes, cudaMemcpyDeviceToHost, stream));
+            },
+            [&](int half) { GLIMMER_CUDA_CHECK(cudaEventRecord(ev_kv_stage[half].get(), stream)); },
+            [&](int half) { GLIMMER_CUDA_CHECK(cudaEventSynchronize(ev_kv_stage[half].get())); });
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
     // nullptr: not enough host RAM. A missing copy only costs time later.
     std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
         const size_t need = kv_range_bytes(rows, global, draft);
@@ -955,26 +983,14 @@ struct GlimmerEngine::Impl {
         h->draft = draft;
         h->data.reset(new (std::nothrow) uint8_t[need]);
         if (!h->data) return nullptr;
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-        uint8_t* to = h->data.get();
-        for_each_kv_range(rows, global, draft, [&](void* from, size_t bytes) {
-            GLIMMER_CUDA_CHECK(cudaMemcpy(to, from, bytes, cudaMemcpyDeviceToHost));
-            to += bytes;
-        });
+        copy_kv(*h, false);
         return h;
     }
 
     void load_kv(const void* copy) {
         const KvBytes& h = *static_cast<const KvBytes*>(copy);
         ensure_kv_mapped(static_cast<int>(h.rows));
-        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
-        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
-        const uint8_t* from = h.data.get();
-        for_each_kv_range(h.rows, h.global, h.draft, [&](void* to, size_t bytes) {
-            GLIMMER_CUDA_CHECK(cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice));
-            from += bytes;
-        });
+        copy_kv(h, true);
     }
 
     // match_prefix_ids() with the copies. Everything that can refuse the request has to come before this call, because the live conversation is cut back
