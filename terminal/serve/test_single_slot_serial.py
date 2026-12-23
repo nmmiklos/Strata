@@ -225,6 +225,19 @@ class SingleSlot(unittest.TestCase):
         self.assertEqual((first.text, second.text, third.text), ("a" * 240, "", "c" * 20))
         self.assertEqual([c.split()[0] for c in self.commands()], ["GEN"] * 2)
 
+    def test_session_files_are_refused_before_the_engine_sees_them(self):
+        """strata-glimmer has no SAVE / RESTORE; its "unknown command" ends the engine."""
+        engine = self.begin("--parallel", "1")
+        with tempfile.TemporaryDirectory() as folder:
+            self.svc.slot_save_path = folder
+            (Path(folder) / "chat").touch()
+            for action in ("save", "restore"):
+                code, body = self.svc.slot_action("0", action, "chat")
+                self.assertEqual((code, body["error"]["message"]), (501, "Muse Glimmer does not support session files"))
+        self.finish(Request(self.svc, prompt("a", 300), 5))
+        self.assertTrue(engine.alive())
+        self.assertEqual(self.commands(), ["GEN prompt=300 kept=0"])
+
     def test_the_start_says_nothing_about_one_slot(self):
         self.begin("--parallel", "1")
         self.assertNotIn("parallel requests:", self.printed.getvalue())
