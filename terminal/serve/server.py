@@ -7400,7 +7400,8 @@ class Service:
                 budget = max(1, max_new - reserve)
         landing = soft_landing_plan(budget, max_new) if (thinking and self.reasoning_soft_landing) else None
         noted = False                                   # the landing note was written
-        parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
+        known_tools = with_history_tools(tools, sampling)       # (reads every tool result of the conversation: once)
+        parser = self.parser_cls(thinking=thinking, tools=known_tools, stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         inkling_special_ids = None
@@ -7428,7 +7429,7 @@ class Service:
         stops = StopMatcher(stop_list) if stop_list else None
 
         # the names the parser takes as declared: the request's tools and those its history called (#4663)
-        declared = [t.get("name") for t in with_history_tools(tools, sampling) or []
+        declared = [t.get("name") for t in known_tools or []
                     if isinstance(t, dict) and isinstance(t.get("name"), str)]
         # (a): armed for a request with tools, across OutputParser, JsonOutputParser, Hy4OutputParser and InklingOutputParser
         hold = ToolMarkupHold(bool(self.tool_markup_retry and declared and self.family in (None, "qwen4")

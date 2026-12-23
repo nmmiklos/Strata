@@ -581,7 +581,6 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
                      "</tool_response>": "\U000F0E0A"}
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
-THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
 
@@ -596,9 +595,56 @@ def literal_tags(controls) -> dict[str, str]:
     return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
+class _TagTable:
+    """What the tag checks need of one `tags` table, built once.  A model can have thousands of control tokens (Muse Glimmer: 2,048), and looking for
+    each of them in every string of a long agent conversation took longer than the template and the tokenizer together."""
+    def __init__(self, tags: dict[str, str]):
+        self.tags, self.size = tags, len(tags)
+        self.own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+        self.order = {tag: i for i, tag in enumerate(tags)}
+        groups: dict[str, set[str]] = {}
+        for tag in tags:
+            groups.setdefault(tag[:2], set()).add(tag)
+        self.groups = tuple((start, sorted({len(t) for t in g}), g) for start, g in groups.items())     # "<|": the tags that begin so, by length
+        self.tag_of = {mark: tag for tag, mark in tags.items()}
+        spans: list[list[int]] = []
+        for c in sorted(map(ord, self.tag_of)):         # the marks as character ranges: an alternation tries each of them at every character
+            if spans and c == spans[-1][1] + 1:
+                spans[-1][1] = c
+            else:
+                spans.append([c, c])
+        self.mark_re = re.compile("[" + "".join(f"{re.escape(chr(a))}-{re.escape(chr(b))}" for a, b in spans) + "]" if spans else "(?!)")
+
+    def find(self, text: str, first: bool = False):
+        """The tags that occur in `text`, in the table's order (`first`: True at the first one)."""
+        got = set()
+        for start, lengths, group in self.groups:
+            at = text.find(start)
+            while at >= 0:
+                for n in lengths:
+                    if text[at:at + n] in group:
+                        if first:
+                            return True
+                        got.add(text[at:at + n])
+                at = text.find(start, at + 1)
+        return sorted(got, key=self.order.__getitem__)
+
+
+_TAG_TABLES: dict[int, _TagTable] = {}
+
+
+def _tag_table(tags: dict[str, str]) -> _TagTable:
+    t = _TAG_TABLES.get(id(tags))
+    if t is None or t.tags is not tags or t.size != len(tags):
+        if len(_TAG_TABLES) > 16:
+            _TAG_TABLES.clear()
+        t = _TAG_TABLES[id(tags)] = _TagTable(tags)
+    return t
+
+
 def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
-    for tag, mark in tags.items():
-        text = text.replace(tag, mark)
+    for tag in _tag_table(tags).find(text):
+        text = text.replace(tag, tags[tag])
     return text
 
 
@@ -614,7 +660,7 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
 
 def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return bool(_tag_table(tags).find(v, first=True))
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
@@ -693,7 +739,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = _tag_table(tags).own
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -717,14 +763,11 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep(tools, tags), True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
-
-
 def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
-    marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    table = _tag_table(tags)
+    marks, mark_re = table.tag_of, table.mark_re
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
