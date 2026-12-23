@@ -432,8 +432,8 @@ struct HostPages {
         void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return nullptr;
 #ifdef MADV_NOHUGEPAGE
-        // Ordinary pages only. When no large page is free, Linux starts to move memory to make one, and while memory that is registered with the
-        // card moves, the driver stops the card. A kernel without large pages refuses this call, and then there is nothing to forbid.
+        // Ordinary pages only: these blocks never ask for large pages. When none are free, Linux may move memory to make some, and while memory that
+        // is registered with the card moves, the driver stops the card. A kernel without large pages refuses this call; then nothing needs to be forbidden.
         (void)::madvise(p, bytes, MADV_NOHUGEPAGE);
 #endif
         return p;

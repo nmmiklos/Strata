@@ -289,10 +289,9 @@ struct FewBlocks {
     }
 };
 
-#ifdef __linux__
+#ifdef MADV_NOHUGEPAGE
 // Does Linux keep large pages away from the memory at p ("nh" in the flags of its mapping)?
 static bool ordinary_pages(const void* p) {
-    if (!std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled")) return true;  // it has none
     std::ifstream maps("/proc/self/smaps");
     const auto at = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p));
     bool here = false;
@@ -302,6 +301,16 @@ static bool ordinary_pages(const void* p) {
         else if (here && line.rfind("VmFlags:", 0) == 0) return line.find(" nh") != std::string::npos;
     }
     return false;
+}
+
+// Not every system can show it: a kernel without large pages refuses the advice, another one may hide the flags. A mapping of the test's own tells.
+static bool shows_ordinary_pages() {
+    constexpr size_t bytes = 1u << 20;
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    const bool shown = ::madvise(p, bytes, MADV_NOHUGEPAGE) == 0 && ordinary_pages(p);
+    ::munmap(p, bytes);
+    return shown;
 }
 #endif
 
@@ -351,12 +360,16 @@ static bool block_pool() {
     KvBlockPool::Blocks c;
     if (!pool.take(3, c) || c.size() != 3) return false;
     for (size_t i = 0; i < 3; ++i) std::memset(c[i].get(), static_cast<int>(i + 1), pool.block);
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < 3; ++i)
         if (c[i][0] != i + 1 || c[i][pool.block - 1] != i + 1) return false;
-#ifdef __linux__
-        if (!ordinary_pages(c[i].get()) || !ordinary_pages(c[i].get() + pool.block - 1)) return false;
-#endif
+#ifdef MADV_NOHUGEPAGE
+    if (shows_ordinary_pages()) {
+        for (size_t i = 0; i < 3; ++i)
+            if (!ordinary_pages(c[i].get()) || !ordinary_pages(c[i].get() + pool.block - 1)) return false;
+    } else {
+        std::puts("      (this system does not show which memory may have large pages: not checked)");
     }
+#endif
     pool.give(c);
     pool.release();
     if (pool.total() != 0) return false;
