@@ -3905,7 +3905,7 @@ struct GlimmerEngine::Impl {
             } else {
                 kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(dc.n_head), static_cast<unsigned>(M)), 256, 0, w.stream>>>(
                     w.q, w.df_cache_k[l], w.df_cache_v[l], w.attn_out,
-                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, false, attn_scale);
+                    w.df_d_kv_len, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, false, attn_scale, w.df_d_kv_len + 1);
             }
 
             project(w, dl.wo, w.attn_out, w.branch, M, false);

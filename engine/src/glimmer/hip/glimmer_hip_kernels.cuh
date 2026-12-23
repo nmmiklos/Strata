@@ -753,7 +753,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
     float* __restrict__ out,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale) {
+    int sw_win, int kv_cap, bool causal, float scale, const int* d_first = nullptr) {  // d_first: rows below it are not valid
     constexpr int kWarps = 8, kWidth = 128;
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
@@ -761,7 +761,7 @@ __global__ void __launch_bounds__(256) k_gqa_attention_fp16_w(
     const int kv_h = h / (n_head / n_kv);
     const int q_pos = pos0 + row;
     const int end_p = causal ? (q_pos + 1) : pos0;
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    const int p0 = max((sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0, d_first ? *d_first : 0);
     const int n_pos = end_p - p0;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
