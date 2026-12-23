@@ -9,6 +9,7 @@
 
 #include "../glimmer_kv_keep.hpp"
 
+#include <cstdlib>
 #include <random>
 #include <set>
 #include <string>
@@ -59,13 +60,18 @@ struct Outcome {
 struct Cell { int64_t pos = -1; uint64_t hash = 0; };
 constexpr uint64_t kJunk = 0xBADull;               // a row of a rejected draft, or of the drafter's own guess
 
+struct HeapBlocks {                                 // blocks of a few bytes, too small for pages of their own
+    static void* map(size_t bytes) noexcept { return std::malloc(bytes); }
+    static void unmap(void* p, size_t) noexcept { std::free(p); }
+};
+
 struct Copy {
     std::vector<Cell> target, draft;                // draft or global empty: not copied
     std::vector<uint64_t> global;
     size_t bytes = 0;
     std::shared_ptr<size_t> all;                    // host RAM of all copies that exist
-    KvBlockPool* pool = nullptr;                    // eight bytes stand for a block; each holds the number of the copy it belongs to
-    KvBlockPool::Blocks blocks;
+    BlockPool<HeapBlocks>* pool = nullptr;          // eight bytes stand for a block; each holds the number of the copy it belongs to
+    BlockPool<HeapBlocks>::Blocks blocks;
     uint64_t number = 0;
     ~Copy() {
         if (all) *all -= bytes;
@@ -86,7 +92,7 @@ public:
     bool kv_corrupted = false;
     int target_sw_win = 0, target_swa_ring_cap = 0;
     int64_t target_swa_oldest = 0, draft_kv_oldest = 0, draft_kv_valid_from = 0;
-    KvBlockPool pool_{sizeof(uint64_t)};
+    BlockPool<HeapBlocks> pool_{sizeof(uint64_t)};
     KvKeeper keeper;
 
     Engine(Shape shape, Policy policy, uint32_t seed = 1)

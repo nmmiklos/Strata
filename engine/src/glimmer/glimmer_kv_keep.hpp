@@ -18,9 +18,20 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <new>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace strata::glimmer {
 
@@ -412,15 +423,39 @@ private:
     }
 };
 
+// Host RAM straight from the system. From malloc a block of this size may stay in the process after it is freed (glibc keeps it for the next one).
+struct HostPages {
+    static void* map(size_t bytes) noexcept {       // nullptr: no memory
+#ifdef _WIN32
+        return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+#endif
+    }
+    static void unmap(void* p, [[maybe_unused]] size_t bytes) noexcept {
+#ifdef _WIN32
+        ::VirtualFree(p, 0, MEM_RELEASE);
+#else
+        ::munmap(p, bytes);
+#endif
+    }
+};
+
 // The host RAM of the copies, in blocks of one size that a dropped copy leaves to the next one. With new memory for every copy (158 MiB per prompt) Linux
 // has to make room all the time, and while it swaps out or moves memory that is registered with the card, the driver stops the card.
 // KvKeeper drops copies before it makes a new one, so there are never more blocks than its budget allows. Not for use by two threads at a time.
-class KvBlockPool {
+template <class Memory>
+class BlockPool {
 public:
-    using Blocks = std::vector<std::unique_ptr<uint8_t[]>>;
+    struct Unmap {
+        size_t bytes = 0;
+        void operator()(uint8_t* p) const noexcept { Memory::unmap(p, bytes); }
+    };
+    using Blocks = std::vector<std::unique_ptr<uint8_t[], Unmap>>;
     const size_t block;                              // bytes
 
-    explicit KvBlockPool(size_t block_bytes) : block(block_bytes) {}
+    explicit BlockPool(size_t block_bytes) : block(block_bytes) {}
 
     size_t count(size_t bytes) const { return (bytes + block - 1) / block; }
     size_t total() const { return total_; }          // blocks that exist, in use or spare
@@ -429,20 +464,19 @@ public:
     // Adds n blocks to `to`. false: the system has no memory left. Then `to` is as before, and the pool has given back what nobody uses.
     bool take(size_t n, Blocks& to) {
         const size_t before = to.size();
-        to.reserve(before + n);
         spare_.reserve(total_ + missing(n));         // so give() never needs memory
         for (; n > 0 && !spare_.empty(); --n) {
             to.push_back(std::move(spare_.back()));
             spare_.pop_back();
         }
         for (; n > 0; --n) {
-            std::unique_ptr<uint8_t[]> b(new (std::nothrow) uint8_t[block]);
-            if (!b) {
+            auto* p = static_cast<uint8_t*>(Memory::map(block));
+            if (!p) {
                 for (; to.size() > before; to.pop_back()) spare_.push_back(std::move(to.back()));
                 release();
                 return false;
             }
-            to.push_back(std::move(b));
+            to.push_back(typename Blocks::value_type(p, Unmap{block}));
             ++total_;
         }
         return true;
@@ -462,6 +496,7 @@ private:
     Blocks spare_;
     size_t total_ = 0;
 };
+using KvBlockPool = BlockPool<HostPages>;
 
 // One long copy between `ranges` on the card, one after the other, and host RAM, through a small pinned buffer: `stage` has two halves of `half` bytes, and
 // the card works on one while the host works on the other.

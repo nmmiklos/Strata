@@ -1029,7 +1029,7 @@ struct GlimmerEngine::Impl {
             if (r.fetched > 0) what += " fetched " + std::to_string(r.fetched) + " tokens,";
             if (r.copy >= 0) what += " rings from the copy at " + std::to_string(r.copy) + ",";
             std::fprintf(stderr, "[glimmer] kv:%s %d of %zu tokens kept, %.0f ms; %zu parked, %.0f MiB of host RAM\n", what.c_str(), r.plan.cached,
-                         ids.size(), (now_sec() - t0) * 1000.0, kv_keeper.parked.size(), static_cast<double>(kv_keeper.bytes()) / 1048576.0);
+                         ids.size(), (now_sec() - t0) * 1000.0, kv_keeper.parked.size(), static_cast<double>(kv_host_blocks.total() * kKvBlock) / 1048576.0);
         }
         return r.plan.cached;
     }

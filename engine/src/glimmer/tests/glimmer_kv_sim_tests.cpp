@@ -271,15 +271,32 @@ static bool staged_copies() {
     return true;
 }
 
-// KvBlockPool with random sizes: a block has one owner, a dropped copy leaves its blocks to the next one, and no memory left is not the end of it.
+// A system with little memory: `left` more blocks can be had, `held` are out.
+struct FewBlocks {
+    static inline size_t left = 0, held = 0;
+    static void* map(size_t bytes) noexcept {
+        if (left == 0) return nullptr;
+        --left;
+        ++held;
+        return std::malloc(bytes);
+    }
+    static void unmap(void* p, size_t) noexcept {
+        --held;
+        std::free(p);
+    }
+};
+
+// The pool with random sizes: a block has one owner, a dropped copy leaves its blocks to the next one, and when the system has no memory left in the
+// middle of a copy, nothing is lost and spare blocks go back.
 static bool block_pool() {
     std::mt19937 rng(20261223);
+    int failed_half_way = 0;
     for (int round = 0; round < 2000; ++round) {
-        KvBlockPool pool(sizeof(int));
-        std::vector<KvBlockPool::Blocks> copies(1 + rng() % 6);
+        BlockPool<FewBlocks> pool(sizeof(int));
+        std::vector<BlockPool<FewBlocks>::Blocks> copies(1 + rng() % 6);
         size_t most = 0;                            // blocks in use at the same time since the last release
         for (int step = 0; step < 60; ++step) {
-            KvBlockPool::Blocks& c = copies[rng() % copies.size()];
+            BlockPool<FewBlocks>::Blocks& c = copies[rng() % copies.size()];
             pool.give(c);
             size_t used = 0;
             for (const auto& x : copies) used += x.size();
@@ -288,10 +305,18 @@ static bool block_pool() {
                 if (pool.total() != used) return false;
                 most = used;
             }
-            const size_t n = rng() % 9;
-            if (!pool.take(n, c) || c.size() != n) return false;
+            const size_t n = rng() % 9, asks = pool.missing(n);
+            FewBlocks::left = rng() % 8 == 0 ? rng() % 4 : 100;
+            const bool enough = asks <= FewBlocks::left;
+            failed_half_way += !enough && FewBlocks::left > 0;
+            if (pool.take(n, c) != enough || c.size() != (enough ? n : 0)) return false;
+            if (!enough) {
+                if (pool.total() != used || FewBlocks::held != used) return false;
+                most = used;
+                continue;
+            }
             most = std::max(most, used + n);
-            if (pool.total() != most || pool.missing(most - used - n) != 0 || pool.missing(most - used - n + 1) != 1) return false;
+            if (pool.total() != most || FewBlocks::held != most || pool.missing(most - used - n) != 0 || pool.missing(most - used - n + 1) != 1) return false;
             const int id = static_cast<int>(&c - copies.data());
             for (auto& b : c) std::memcpy(b.get(), &id, sizeof id);
             for (size_t k = 0; k < copies.size(); ++k) {
@@ -301,10 +326,20 @@ static bool block_pool() {
             }
         }
     }
-    volatile size_t huge = std::numeric_limits<size_t>::max() / 4;   // more than the system can give
-    KvBlockPool pool(huge);
+    if (FewBlocks::held != 0 || failed_half_way < 1000) return false;
+
+    KvBlockPool pool(1u << 20);                      // the same with real memory
     KvBlockPool::Blocks c;
-    return !pool.take(2, c) && c.empty() && pool.total() == 0 && pool.missing(1) == 1 && pool.count(1) == 1 && pool.count(0) == 0;
+    if (!pool.take(3, c) || c.size() != 3) return false;
+    for (size_t i = 0; i < 3; ++i) std::memset(c[i].get(), static_cast<int>(i + 1), pool.block);
+    for (size_t i = 0; i < 3; ++i) {
+        if (c[i][0] != i + 1 || c[i][pool.block - 1] != i + 1) return false;
+    }
+    pool.give(c);
+    pool.release();
+    if (pool.total() != 0) return false;
+    KvBlockPool huge(std::numeric_limits<size_t>::max() / 4);        // more than the system can give
+    return !huge.take(2, c) && c.empty() && huge.total() == 0 && huge.missing(1) == 1 && huge.count(1) == 1 && huge.count(0) == 0;
 }
 
 int main() {
