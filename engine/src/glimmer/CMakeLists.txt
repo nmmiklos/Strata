@@ -492,6 +492,13 @@ if(STRATA_BUILD_TESTS)
   set_target_properties(glimmer_selector_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
   )
+  add_executable(glimmer_draft_tree_tests
+    tests/glimmer_draft_tree_tests.cpp
+  )
+  target_include_directories(glimmer_draft_tree_tests PRIVATE ${_glimmer_includes})
+  set_target_properties(glimmer_draft_tree_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+  )
   add_executable(glimmer_kv_sim_tests
     tests/glimmer_kv_sim_tests.cpp
   )
@@ -511,6 +518,7 @@ if(STRATA_BUILD_TESTS)
   enable_testing()
   add_test(NAME glimmer_protocol_tests COMMAND glimmer_protocol_tests)
   add_test(NAME glimmer_selector_tests COMMAND glimmer_selector_tests)
+  add_test(NAME glimmer_draft_tree_tests COMMAND glimmer_draft_tree_tests)
   add_test(NAME glimmer_kv_sim_tests COMMAND glimmer_kv_sim_tests)
   add_test(NAME glimmer_vision_cpu_tests COMMAND glimmer_vision_cpu_tests)
 endif()

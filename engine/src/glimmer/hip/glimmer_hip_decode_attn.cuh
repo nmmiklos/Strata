@@ -154,11 +154,14 @@ struct FmtF16 {
 };
 
 // ---------------------------------------------------------------------------------------------------- shared pieces
-struct KeyRange { int lo, end; };  // absolute key positions [lo, end)
+// Cache rows [lo, end) that a row may look at. The rows from `tree` on are those of a draft tree: tree + i only counts if bit i of `mask` is set.
+struct KeyRange { int lo, end, tree; uint32_t mask; };
 
-__device__ __forceinline__ KeyRange key_range(int pos0, int row, int sw_win, bool causal) {
+// d_tree: nullptr, or depth[16] and mask[16] of a draft tree (glimmer_draft_tree.hpp). Its row r is stored at pos0 + r and stands at pos0 + depth[r] in the text.
+__device__ __forceinline__ KeyRange key_range(int pos0, int row, int sw_win, bool causal, const int* d_tree = nullptr) {
     const int end = causal ? (pos0 + row + 1) : pos0;
-    return KeyRange{(sw_win > 0 && end > sw_win) ? (end - sw_win) : 0, end};
+    const int next = d_tree ? (pos0 + d_tree[row] + 1) : end;
+    return KeyRange{(sw_win > 0 && next > sw_win) ? (next - sw_win) : 0, end, d_tree ? pos0 : end, d_tree ? static_cast<uint32_t>(d_tree[16 + row]) : ~0u};
 }
 
 // Physical slot of this lane's key.  Keys outside [lo, end) are clamped onto a valid key, so masked lanes never touch memory
@@ -181,11 +184,12 @@ struct HeadState {
 // S (lane = head, element j = key 8*hi + j) -> FP16 P in the layout of a B fragment.  One cross-lane op.
 __device__ __forceinline__ f16x8 softmax_tile(f32x8 s, int tile, int hi, KeyRange r, HeadState& st) {
     const int base = tile * 16;
-    if (base < r.lo || base + 16 > r.end) {  // edge tile: uniform branch
+    if (base < r.lo || base + 16 > r.tree) {  // edge tile: uniform branch
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int a = base + hi * 8 + j;
-            s[j] = (a >= r.lo && a < r.end) ? s[j] : -INFINITY;
+            const bool seen = a >= r.lo && a < r.end && (a < r.tree || ((r.mask >> ((a - r.tree) & 31)) & 1u) != 0u);
+            s[j] = seen ? s[j] : -INFINITY;
         }
     }
     float tm = s[0];
@@ -320,7 +324,7 @@ __global__ void __launch_bounds__(kRows * 32) k_gqa_split_wmma_wn(
     float* __restrict__ part_o, float* __restrict__ part_m, float* __restrict__ part_l,
     const int* __restrict__ d_pos, int T, int n_head, int n_kv, int head_dim,
     int sw_win, int kv_cap, bool causal, float scale, int num_splits,
-    int split_stride = 0) {
+    int split_stride = 0, const int* __restrict__ d_tree = nullptr) {
     static_assert(kRows == 8, "wave w dequantises dt block w");
     (void)head_dim;
     const int tid = static_cast<int>(threadIdx.x), wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
@@ -334,8 +338,11 @@ __global__ void __launch_bounds__(kRows * 32) k_gqa_split_wmma_wn(
     const size_t ml = rh * stride + sp;
 
     const int pos0 = *d_pos;
-    const KeyRange first = key_range(pos0, row0, sw_win, causal), last = key_range(pos0, row0 + n_rows - 1, sw_win, causal);
-    const KeyRange mine = key_range(pos0, row, sw_win, causal);
+    KeyRange first = key_range(pos0, row0, sw_win, causal, d_tree);
+    const KeyRange last = key_range(pos0, row0 + n_rows - 1, sw_win, causal, d_tree), mine = key_range(pos0, row, sw_win, causal, d_tree);
+    if (d_tree) {   // depths do not have to grow with the row
+        for (int i = 1; i < n_rows; ++i) first.lo = min(first.lo, key_range(pos0, row0 + i, sw_win, causal, d_tree).lo);
+    }
     const SplitTiles tl = split_tiles(first.lo, last.end, sp, num_splits);
     if (tl.t0 >= tl.t1) {
         if (active && hi == 0) { part_m[ml] = -INFINITY; part_l[ml] = 0.0f; }
@@ -415,21 +422,37 @@ __host__ __device__ __forceinline__ int gqa_split_wmma_splits(int T, int sw_win)
 }
 
 // Stage 1 for the q4_1 / fp16 branches of run_solo_attention (T = 1..512, n_head = 16 * n_kv, head_dim = 128).
-// Returns the number of splits: pass it to launch_gqa_split_reduce as n_gpu_splits and as split_stride.
+// Returns the number of splits: pass it to launch_gqa_split_reduce as n_gpu_splits and as split_stride. d_tree: see key_range(); only with T = 16.
 template <typename Fmt>
 inline int launch_gqa_split_wmma(
     const float* q, const typename Fmt::elem* cache_k, const typename Fmt::elem* cache_v,
     float* part_o, float* part_m, float* part_l, const int* d_pos, int T, int n_head, int n_kv, int head_dim,
-    int sw_win, int kv_cap, bool causal, float scale, hipStream_t stream) {
+    int sw_win, int kv_cap, bool causal, float scale, hipStream_t stream, const int* d_tree = nullptr) {
     const int splits = gqa_split_wmma_splits(T, sw_win);
     if (T == 1) {
         k_gqa_split_wmma_w1<Fmt><<<dim3(n_kv, T, splits), 32, 0, stream>>>(
             q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, causal, scale, splits);
     } else {
         k_gqa_split_wmma_wn<Fmt><<<dim3(n_kv, (T + 7) / 8, splits), 256, 0, stream>>>(
-            q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, causal, scale, splits);
+            q, cache_k, cache_v, part_o, part_m, part_l, d_pos, T, n_head, n_kv, head_dim, sw_win, kv_cap, causal, scale, splits, 0, d_tree);
     }
     return splits;
+}
+
+// ---------------------------------------------------------------------------------------------------- draft trees
+// A pass with a draft tree writes row r of the tree to cache row pos0 + r. Afterwards the accepted rows move together, to pos0, pos0 + 1, ...
+struct RowCache { uint32_t* rows; int words, ring; };  // words per row; ring: rows after which the cache starts again, 0 = never
+struct KeptRows { int n, row[16]; };                   // ascending and row[0] = 0, so a row is read before anything is written over it
+
+__global__ void __launch_bounds__(256) k_keep_rows(const RowCache* __restrict__ caches, KeptRows keep, int pos0) {
+    const RowCache c = caches[blockIdx.x];
+    const int word = static_cast<int>(blockIdx.y * 256 + threadIdx.x);
+    if (word >= c.words) return;
+    const auto at = [&](int r) { return c.rows + static_cast<size_t>(c.ring > 0 ? (pos0 + r) % c.ring : pos0 + r) * c.words + word; };
+#pragma unroll 1
+    for (int i = 1; i < keep.n; ++i) {
+        if (keep.row[i] != i) *at(i) = *at(keep.row[i]);
+    }
 }
 
 }  // namespace strata::glimmer::hip_da

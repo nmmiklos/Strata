@@ -242,6 +242,8 @@ public:
 
     int rank() const noexcept { return rank_; }
     int vocab() const noexcept { return vocab_; }
+    const uint16_t* pred() const noexcept { return pred_; }
+    const uint16_t* succ() const noexcept { return succ_; }
     size_t ram_bytes() const noexcept {
         return (pred_ && succ_ && rank_ > 0 && vocab_ > 0)
             ? (2ULL * static_cast<size_t>(vocab_) * static_cast<size_t>(rank_) * sizeof(uint16_t))

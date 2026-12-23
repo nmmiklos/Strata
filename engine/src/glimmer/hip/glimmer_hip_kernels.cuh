@@ -5586,7 +5586,8 @@ __global__ void k_verify_exp_race(
     int32_t* __restrict__ out_ids,          // [count]
     int32_t* __restrict__ out_accept,       // [count] or nullptr
     int vocab, float inv_temp, int top_k, float top_p, float min_p,
-    uint64_t seed, uint64_t pos0) {
+    uint64_t seed, uint64_t pos0,
+    const int32_t* __restrict__ d_depth = nullptr) {  // draft tree: row r stands at pos0 + d_depth[r]
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const float* lr = logits + static_cast<size_t>(row) * vocab;
     const bool has_draft = (draft_ids != nullptr && row < static_cast<int>(gridDim.x) - 1);
@@ -5648,7 +5649,7 @@ __global__ void k_verify_exp_race(
             }
             return;
         }
-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(d_depth ? d_depth[row] : row);
         const double inv_td = static_cast<double>(inv_temp);
         int bval = 0;
         double best_sc = -INFINITY;
@@ -5866,7 +5867,7 @@ __global__ void k_verify_exp_race(
         }
     }
 
-    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(d_depth ? d_depth[row] : row);
     const double inv_td = static_cast<double>(inv_temp);
     int bval = 0;
     double best_sc = -INFINITY;
@@ -6374,7 +6375,8 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     int page_size,
     int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true,
+    const int* __restrict__ d_depth = nullptr) {  // draft tree (PAGED=false): row r stands at pos0 + d_depth[r] in the text
     const int h = static_cast<int>(blockIdx.x);
     const int row = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -6426,7 +6428,7 @@ __global__ void __launch_bounds__(64) k_qk_norm_rope_kv_stacked(
     if (is_local) {
         const float freq = rope_inv_freq(tid, head_dim, rope_base);
         float sn, cs;
-        rope_sincos(abs_pos, freq, sn, cs);
+        rope_sincos(d_depth ? (*d_pos) + d_depth[row] : abs_pos, freq, sn, cs);
         const float rx0 = x0 * cs - x1 * sn;
         const float rx1 = x0 * sn + x1 * cs;
         x0 = rx0;
@@ -6627,39 +6629,39 @@ inline void launch_qk_norm_rope_kv_stacked(
     void* cache_k, void* cache_v,
     const int* d_pos, int T, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool is_local, int ring_cap,
-    cudaStream_t stream, bool interleaved_rope = true) {
+    cudaStream_t stream, const int* d_depth = nullptr, bool interleaved_rope = true) {
     const dim3 grid(static_cast<unsigned>((q ? n_head : 0) + n_kv), static_cast<unsigned>(T));
     const unsigned blk = static_cast<unsigned>(head_dim >> 1);
     switch (fmt) {
         case KvCacheFmt::Fp16:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Fp16, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
         case KvCacheFmt::Q8_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q8_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
         case KvCacheFmt::Q5_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q5_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
         case KvCacheFmt::Q4_0:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_0, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
         case KvCacheFmt::Q4_1:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::Q4_1, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
         case KvCacheFmt::NvFp4:
             k_qk_norm_rope_kv_stacked<KvCacheFmt::NvFp4, false><<<grid, blk, 0, stream>>>(
                 q, kv_stacked, q_norm, k_norm, cache_k, cache_v, d_pos, nullptr, nullptr, nullptr, 0, 64,
-                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope);
+                n_head, n_kv, head_dim, eps, rope_base, is_local, ring_cap, interleaved_rope, d_depth);
             break;
     }
 }

@@ -21,6 +21,7 @@
 
 #include "../glimmer_cpu_ffn.hpp"
 #include "../glimmer_cpu_selector.hpp"
+#include "../glimmer_draft_tree.hpp"
 #include "../glimmer_engine.hpp"
 #include "../glimmer_host_pool.hpp"
 #include "../glimmer_kv_keep.hpp"
@@ -703,10 +704,18 @@ struct GlimmerEngine::Impl {
     bool use_ze_spec = false;
     // Requests with a temperature sample their DFlash drafts from softmax(score / (factor x temperature)) and hand those probabilities to the
     // verifier, whose accept / residual step is exact for any proposal. Host selector and Leviathan mode only. GLIMMER_DRAFT_TEMP=0: arg-max drafts.
+    // Only where no tree is possible, see can_draft_trees().
     float draft_temp_factor = 0.7f;
     float draft_temp = 0.0f;       // set per request
     std::mt19937_64 draft_rng;     // independent of the verifier's generator
     int draft_offer_k = 15;
+    // Requests without penalties verify a tree of drafts instead of a chain (glimmer_draft_tree.hpp). GLIMMER_DRAFT_TREE=0: always chains.
+    bool use_draft_tree = true;
+    int32_t* d_tree = nullptr;               // depth[16], mask[16] of the current tree; allocated with the first one
+    const int32_t* tree_of_pass = nullptr;   // d_tree while a pass with a tree is recorded or run
+    PinnedBuf<int32_t> h_tree;
+    hip_da::RowCache* d_row_caches = nullptr;  // K and V of all layers, then the taps
+    int n_row_caches = 0;
     int tc16_bm_mode = 0;
     bool prof_ops = false;
     bool prof_rounds = false;
@@ -850,6 +859,8 @@ struct GlimmerEngine::Impl {
     uint8_t graph_raw_no_taps_state[kGraphWidthCount] = {};
     cudaGraphExec_t graph_raw_taps[kGraphWidthCount] = {};
     uint8_t graph_raw_taps_state[kGraphWidthCount] = {};
+    cudaGraphExec_t graph_tree[2] = {};      // [0]: logits for the race, [1]: best token of every row
+    uint8_t graph_tree_state[2] = {};
     cudaGraphExec_t graph_draft = nullptr;
     cudaGraph_t graph_draft_raw = nullptr;
     uint8_t graph_draft_state = 0;
@@ -1184,6 +1195,7 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_HOST_MIB"); e && *e) kv_keeper.budget = static_cast<size_t>(std::max(0, std::atoi(e))) << 20;
         kv_keeper.end_id = model.cfg.eot_id;
         if (const char* e = std::getenv("GLIMMER_DRAFT_TEMP"); e && *e) draft_temp_factor = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 4.0f);
+        if (const char* e = std::getenv("GLIMMER_DRAFT_TREE"); e && *e) use_draft_tree = std::atoi(e) != 0;
         if (const char* e = std::getenv("GLIMMER_DECODE_ATTN"); e && *e) {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
         }
@@ -1923,6 +1935,9 @@ struct GlimmerEngine::Impl {
             if (graph_greedy_taps[i])    { cudaGraphExecDestroy(graph_greedy_taps[i]);    graph_greedy_taps[i] = nullptr; }
             if (graph_raw_no_taps[i])    { cudaGraphExecDestroy(graph_raw_no_taps[i]);    graph_raw_no_taps[i] = nullptr; }
             if (graph_raw_taps[i])       { cudaGraphExecDestroy(graph_raw_taps[i]);       graph_raw_taps[i] = nullptr; }
+        }
+        for (auto& g : graph_tree) {
+            if (g) { cudaGraphExecDestroy(g); g = nullptr; }
         }
         for (int i = 0; i < kBatchBucketCount; ++i) {
             if (graph_batch_greedy[i]) { cudaGraphExecDestroy(graph_batch_greedy[i]); graph_batch_greedy[i] = nullptr; }
@@ -2747,7 +2762,7 @@ struct GlimmerEngine::Impl {
             kernels::launch_qk_norm_rope_kv_stacked(
                 lfmt, w.q, w.k, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                 ck_ptr, cv_ptr, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, w.stream);
+                cfg.rms_eps, cfg.rope_base, use_rope, kv_cap, w.stream, tree_of_pass);
         } else {
             const dim3 g(static_cast<unsigned>(cfg.n_head + cfg.n_kv), static_cast<unsigned>(T));
             const unsigned blk = static_cast<unsigned>(cfg.head_dim / 2);
@@ -2807,11 +2822,11 @@ struct GlimmerEngine::Impl {
                 ? hip_da::launch_gqa_split_wmma<hip_da::FmtQ41>(
                       w.q, reinterpret_cast<const uint8_t*>(w.cache_k8[l]), reinterpret_cast<const uint8_t*>(w.cache_v8[l]),
                       w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                      sw_win, kv_cap, true, attn_scale, w.stream)
+                      sw_win, kv_cap, true, attn_scale, w.stream, tree_of_pass)
                 : hip_da::launch_gqa_split_wmma<hip_da::FmtF16>(
                       w.q, reinterpret_cast<const __half*>(w.cache_k[l]), reinterpret_cast<const __half*>(w.cache_v[l]),
                       w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                      sw_win, kv_cap, true, attn_scale, w.stream);
+                      sw_win, kv_cap, true, attn_scale, w.stream, tree_of_pass);
             reduce_splits(w, T, cfg.n_head, cfg.head_dim, n_sp);
             return;
         }
@@ -3307,8 +3322,9 @@ struct GlimmerEngine::Impl {
         forward_target_body(T, logit_mode, capture_taps);
     }
 
+    // tree: the 16 rows are a draft tree, not consecutive tokens (only when can_draft_trees()).
     void forward_target(const int32_t* token_ids, int T, int pos0,
-                        LogitMode logit_mode, bool capture_taps) {
+                        LogitMode logit_mode, bool capture_taps, const DraftTree* tree = nullptr) {
         if (paged_batch_active) {
             if (batch_active_count_impl() > 0) {
                 throw std::runtime_error("Cannot run solo forward_target while batch slots are active");
@@ -3349,6 +3365,17 @@ struct GlimmerEngine::Impl {
         }
         note_target_kv_write(pos0, T);
 
+        if (tree) {
+            std::memcpy(h_tree.get(), tree->depth.data(), sizeof(tree->depth));   // read by the GPU before the verify step waits for it
+            std::memcpy(h_tree.get() + DraftTree::kRows, tree->mask.data(), sizeof(tree->mask));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_tree, h_tree.get(), 2u * DraftTree::kRows * sizeof(int32_t), cudaMemcpyHostToDevice, ws[0].stream));
+        }
+        struct TreeOfPass {
+            const int32_t*& p;
+            ~TreeOfPass() { p = nullptr; }
+        } tree_scope{tree_of_pass};
+        tree_of_pass = tree ? d_tree : nullptr;
+
         auto run_target = [&]() {
             if (gpu_emb) {
                 kernels::launch_gather_embed_f32(
@@ -3368,7 +3395,10 @@ struct GlimmerEngine::Impl {
                 (T == 1 && logit_mode == LogitMode::LastRaw) ||
                 (T > 1  && logit_mode == LogitMode::AllRaw);
             const bool warm_lt = (T >= 16);
-            if (is_greedy_mode) {
+            if (tree) {
+                const int greedy = logit_mode == LogitMode::AllGreedyArgmax ? 1 : 0;
+                if (run_or_capture_graph(0, ws[0].stream, graph_tree[greedy], graph_tree_state[greedy], run_target, nullptr, warm_lt)) return;
+            } else if (is_greedy_mode) {
                 cudaGraphExec_t& g_exec = capture_taps ? graph_greedy_taps[gidx] : graph_greedy_no_taps[gidx];
                 uint8_t& g_state = capture_taps ? graph_greedy_taps_state[gidx] : graph_greedy_no_taps_state[gidx];
                 cudaGraph_t* raw_out = (capture_taps && T == kMaxDraft) ? &graph_verify16_raw : nullptr;
@@ -3656,6 +3686,74 @@ struct GlimmerEngine::Impl {
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
+    // ---- Draft trees ----
+
+    bool can_draft_trees() const {
+        const auto& cfg = model.cfg;
+        const auto& w = ws[0];
+        const auto split = [&](KvMode m, int cap) { return (m == KvMode::Q4_1 || m == KvMode::Fp16) && split_keys_fit(DraftTree::kRows, split_attn_rows, cap); };
+        if (!use_draft_tree || model.num_gpus != 1 || paged_batch_active || parallel_slots > 1 || !model.df_cfg.enabled || !model.selector_on_host ||
+            !host_selector.ready() || model.df_cfg.block_size != DraftTree::kRows || draft_offer_k + 1 != DraftTree::kRows || max_logit_rows < DraftTree::kRows) return false;
+        if (!use_kv_split || w.kv_part_o == nullptr || !use_wmma_decode_attn || !w.is_rdna4 || cfg.n_head != 32 || cfg.n_kv != 2 || cfg.head_dim != 128 ||
+            !split(global_kv_mode, 0) || !split(swa_kv_mode, target_swa_ring_cap)) return false;
+        const int kv_dim = cfg.n_kv * cfg.head_dim;
+        return std::all_of(model.layers.begin(), model.layers.end(), [&](const auto& lw) { return lw.wkv.d_ptr != nullptr && lw.wkv.n_out == 2 * kv_dim; });
+    }
+
+    void prepare_tree_buffers() {
+        if (d_tree) return;
+        auto& w = ws[0];
+        const auto& cfg = model.cfg;
+        std::vector<hip_da::RowCache> caches;
+        size_t i = 0;
+        for_each_kv_range(1, true, false, [&](void* p, size_t bytes) {
+            const bool full = cfg.sw_pattern[i++ / 2] == 0;
+            caches.push_back({static_cast<uint32_t*>(p), static_cast<int>(bytes / 4), full ? 0 : target_swa_ring_cap});
+        });
+        caches.push_back({reinterpret_cast<uint32_t*>(w.taps), 5 * cfg.n_embd, 0});
+        n_row_caches = static_cast<int>(caches.size());
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        d_row_caches = w.alloc<hip_da::RowCache>(caches.size());
+        GLIMMER_CUDA_CHECK(cudaMemcpy(d_row_caches, caches.data(), caches.size() * sizeof(caches[0]), cudaMemcpyHostToDevice));
+        h_tree.alloc(2u * DraftTree::kRows);
+        d_tree = w.alloc<int32_t>(2u * DraftTree::kRows);
+    }
+
+    // The rows of the accepted path move to the front, in the caches and in the taps.
+    void keep_rows(const hip_da::KeptRows& keep, int pos0) {
+        bool moved = false;
+        for (int i = 1; i < keep.n; ++i) moved |= keep.row[i] != i;
+        if (!moved) return;
+        auto& w = ws[0];
+        const auto caches = static_cast<unsigned>(n_row_caches - 1), blocks = static_cast<unsigned>((5 * model.cfg.n_embd + 255) / 256);
+        hip_da::k_keep_rows<<<caches, 256, 0, w.stream>>>(d_row_caches, keep, pos0);
+        hip_da::k_keep_rows<<<dim3(1, blocks), 256, 0, w.stream>>>(d_row_caches + caches, keep, 0);
+    }
+
+    // The target's tokens after every row of the tree, then the walk from row 0. ids and the result are in the order of the accepted path.
+    std::vector<int32_t> verify_tree(const DraftTree& tree, const SampleOptions& opts, uint64_t seed, int pos0, std::vector<int32_t>& ids, int& out_accepted) {
+        constexpr unsigned rows = DraftTree::kRows;
+        auto& w = ws[0];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        if (opts.temperature > 0.0f) {      // otherwise the pass has already taken the best token of every row
+            kernels::k_verify_exp_race<<<rows, 256, 0, w.stream>>>(
+                w.logits, nullptr, w.argmax_ids, nullptr, model.cfg.vocab_size, 1.0f / std::max(1e-5f, opts.temperature),
+                opts.top_k, opts.top_p, opts.min_p, seed, static_cast<uint64_t>(pos0), d_tree);
+        }
+        const std::vector<int32_t> choice = read_argmax_ids(static_cast<int>(rows));
+        hip_da::KeptRows keep{};
+        keep.n = tree.accepted(choice.data(), keep.row);
+        std::vector<int32_t> next(rows, 0);
+        for (int i = 0; i < keep.n; ++i) {
+            const auto r = static_cast<size_t>(keep.row[i]);
+            ids[static_cast<size_t>(i)] = tree.id[r];
+            next[static_cast<size_t>(i)] = choice[r];
+        }
+        keep_rows(keep, pos0);
+        out_accepted = keep.n - 1;
+        return next;
+    }
+
     // ---- DFlash-2 Tap Ingest & Proposal (with Fused Conv+Norm+Q8_1, Epilogue TopK16, & Host Selector) ----
 
     void ingest_draft_taps_body(int T) {
@@ -3850,7 +3948,8 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    // tree: drafts a tree for a race with this seed and temperature instead of a chain (only when can_draft_trees()).
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, DraftTree* tree = nullptr, uint64_t seed = 0, float temperature = 0.0f) {
         const auto& dc = model.df_cfg;
         const int M = dc.block_size; // 16
         const int H = dc.n_embd;
@@ -3906,6 +4005,11 @@ struct GlimmerEngine::Impl {
                 cudaMemcpyDeviceToHost, w.stream));
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
 
+            if (tree) {
+                *tree = race_draft_tree(h_df_cands.get(), h_df_cand_cnt.get(), h_df_gate.get(), host_selector.pred(), host_selector.succ(),
+                                        host_selector.rank(), host_selector.vocab(), anchor_id, seed, static_cast<uint64_t>(df_pos), temperature);
+                return std::vector<int32_t>(tree->id.begin(), tree->id.end());
+            }
             host_selector.select_chain15(
                 h_df_cands.get(), h_df_gate.get(),
                 h_df_ids_sel.get(), h_df_cand_q_sel.get(),
@@ -5178,8 +5282,33 @@ bool GlimmerEngine::eval_teacher_forced(
     if (const char* e = std::getenv("GLIMMER_TF_STEP"); e && *e) {
         step = std::clamp(std::atoi(e), 1, std::min<int>(Impl::kMaxDraft, impl_->max_logit_rows));
     }
-    int pos = n_prompt;
-    for (int p = 1; p < tf_count; p += step) {
+    int pos = n_prompt, p = 1;
+    // GLIMMER_TF_TREE=<seed>: the same text in draft trees, with wrong branches between the right tokens. Checks the mask, the positions and the moving of the rows.
+    if (const char* e = std::getenv("GLIMMER_TF_TREE"); e && *e) {
+        if (!impl_->can_draft_trees()) throw std::runtime_error("GLIMMER_TF_TREE needs a drafter and a GPU that can verify trees");
+        impl_->prepare_tree_buffers();
+        std::mt19937 rng(static_cast<unsigned>(std::atoi(e)));
+        while (p < tf_count) {
+            DraftTree tree;
+            hip_da::KeptRows keep{};
+            keep.n = 1;
+            tree.add(cont_ids[static_cast<size_t>(p - 1)], -1);
+            while (tree.n < DraftTree::kRows) {
+                if (p + keep.n < tf_count && rng() % 2) {
+                    keep.row[keep.n] = tree.add(cont_ids[static_cast<size_t>(p - 1 + keep.n)], keep.row[keep.n - 1]);
+                    ++keep.n;
+                } else {
+                    tree.add(static_cast<int32_t>(rng() % static_cast<unsigned>(vocab)), static_cast<int>(rng() % static_cast<unsigned>(tree.n)));
+                }
+            }
+            impl_->forward_target(tree.id.data(), DraftTree::kRows, pos, LogitMode::AllRaw, true, &tree);
+            for (int i = 0; i < keep.n; ++i) record_pos(p + i, keep.row[i]);
+            impl_->keep_rows(keep, pos);
+            pos += keep.n;
+            p += keep.n;
+        }
+    }
+    for (; p < tf_count; p += step) {
         const int n = std::min(step, tf_count - p);
         impl_->forward_target(cont_ids.data() + (p - 1), n, pos, n == 1 ? LogitMode::LastRaw : LogitMode::AllRaw, false);
         pos += n;
@@ -5366,14 +5495,17 @@ std::vector<int32_t> GlimmerEngine::generate(
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
     const uint64_t ze_seed = opts.seed ? opts.seed : 42ULL;
-    impl_->draft_temp = (opts.temperature > 0.0f && !impl_->use_ze_spec) ? impl_->draft_temp_factor * opts.temperature : 0.0f;
+    const bool trees = use_dflash && !pen_on && impl_->can_draft_trees();
+    const bool race = opts.temperature > 0.0f && (impl_->use_ze_spec || trees);   // every token of the reply comes from the exponential race
+    if (trees) impl_->prepare_tree_buffers();
+    impl_->draft_temp = (opts.temperature > 0.0f && !race) ? impl_->draft_temp_factor * opts.temperature : 0.0f;
     impl_->draft_rng.seed(ze_seed ^ 0x9E3779B97F4A7C15ULL);
     int32_t tok = 0;
     if (greedy_fast) {
         tok = impl_->read_argmax_one();
     } else {
         if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
-        if (impl_->use_ze_spec && opts.temperature > 0.0f) {
+        if (race) {
             const int td = impl_->model.num_gpus - 1;
             auto& w = impl_->ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -5446,7 +5578,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             next_tok = impl_->read_argmax_one();
         } else {
             if (pen_on) impl_->apply_penalties_gpu(0, 1, pen_hist, nullptr, opts);
-            if (impl_->use_ze_spec && opts.temperature > 0.0f) {
+            if (race) {
                 const int td = impl_->model.num_gpus - 1;
                 auto& w = impl_->ws[td];
                 GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -5535,8 +5667,10 @@ std::vector<int32_t> GlimmerEngine::generate(
                     ++stats.suffix_rounds;
                 }
             }
+            const bool with_tree = trees && !from_suffix;
+            DraftTree tree;
             if (!from_suffix) {
-                draft_ids = impl_->draft_propose(tok, pos);
+                draft_ids = impl_->draft_propose(tok, pos, with_tree ? &tree : nullptr, ze_seed, opts.temperature);
                 if (static_cast<int>(draft_ids.size()) > df_verify_w) {
                     draft_ids.resize(static_cast<size_t>(df_verify_w));
                 }
@@ -5547,11 +5681,13 @@ std::vector<int32_t> GlimmerEngine::generate(
             impl_->ensure_kv_mapped(pos + W);
             impl_->forward_target(draft_ids.data(), W, pos,
                                   greedy_fast ? LogitMode::AllGreedyArgmax : LogitMode::AllRaw,
-                                  /*capture_taps=*/true);
+                                  /*capture_taps=*/true, with_tree ? &tree : nullptr);
 
             int accepted = 0;
             std::vector<int32_t> verified;
-            if (greedy_fast) {
+            if (with_tree) {
+                verified = impl_->verify_tree(tree, opts, ze_seed, pos, draft_ids, accepted);
+            } else if (greedy_fast) {
                 verified = impl_->read_argmax_ids(W);
                 while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
                     ++accepted;
@@ -5563,7 +5699,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                     while (accepted < W - 1 && verified[static_cast<size_t>(accepted)] == draft_ids[static_cast<size_t>(accepted + 1)]) {
                         ++accepted;
                     }
-                } else if (impl_->use_ze_spec) {
+                } else if (race) {
                     verified = impl_->verify_tokens_ze(W, draft_ids.data(), opts, ze_seed, static_cast<uint64_t>(pos), accepted);
                 } else {
                     verified = impl_->verify_tokens_leviathan(W, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
