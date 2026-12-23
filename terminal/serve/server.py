@@ -1652,6 +1652,15 @@ class StrataEngine:
         return keys
 
     @staticmethod
+    def _seed_key(sampling: dict) -> str:
+        """The `seed=` key, the same for every engine: -1 (standard convention) asks for a fresh seed per request;
+        no seed or 0 sends none, and the engine keeps its own default (some use the same one every time)."""
+        seed = sampling.get("seed")
+        if isinstance(seed, int) and seed == -1:
+            seed = time.time_ns() & 0x7fffffffffffffff or 1
+        return f" seed={seed}" if isinstance(seed, int) and seed > 0 else ""
+
+    @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
             keys = ""
@@ -1668,11 +1677,7 @@ class StrataEngine:
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
             keys += StrataEngine._penalty_keys(sampling)
-            seed = sampling.get("seed")
-            if isinstance(seed, int) and seed == -1:    # standard convention: -1 asks for a fresh seed (without one the engine uses 42 for every request)
-                seed = time.time_ns() & 0x7fffffffffffffff or 1
-            if isinstance(seed, int) and seed > 0:
-                keys += f" seed={seed}"
+            keys += StrataEngine._seed_key(sampling)
             for p in sampling.get("strata_hy4_images") or []:
                 keys += " image=" + muse_kind.encode_path(p)
             return keys
@@ -1692,9 +1697,7 @@ class StrataEngine:
             mp = sampling.get("min_p")
             if isinstance(mp, (int, float)) and not isinstance(mp, bool) and 0.0 <= float(mp) <= 1.0:
                 keys += f" min_p={float(mp)!r}"
-            seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
-                keys += f" seed={seed}"
+            keys += StrataEngine._seed_key(sampling)
             predict = sampling.get("strata_predict")                            # a predicted output (OpenAI `prediction`): the engine's speculative decoding is greedy only, so a sampled request does not carry it
             if "temperature=" not in keys and isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
                 keys += " predict=" + ",".join(str(t) for t in predict)
@@ -1714,9 +1717,7 @@ class StrataEngine:
             tk = sampling.get("top_k")
             if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
                 keys += f" top_k={tk if 1 <= tk <= 64 else 64}"      # the engine's sampled path keeps at most 64 candidates
-            seed = sampling.get("seed")
-            if isinstance(seed, int) and seed > 0:
-                keys += f" seed={seed}"
+            keys += StrataEngine._seed_key(sampling)
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (serve/ling32_kind.py), one key each, in prompt order
                 keys += " image=" + ling32_kind.encode_path(p)
             return keys
@@ -1739,11 +1740,7 @@ class StrataEngine:
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
         keys += StrataEngine._penalty_keys(sampling)
-        seed = sampling.get("seed")
-        if isinstance(seed, int) and seed == -1:        # standard convention: -1 asks for a fresh seed
-            seed = time.time_ns() & 0x7fffffffffffffff or 1
-        if isinstance(seed, int) and seed > 0:
-            keys += f" seed={seed}"
+        keys += StrataEngine._seed_key(sampling)
         if hy4 or inkling:
             # Hy4-Flash & Inkling-2-Mini: strip Flash-Next-only keys; pass image=<path> keys cleanly
             for p in sampling.get("strata_hy4_images") or []:

@@ -2072,6 +2072,18 @@ class SamplingKeys(unittest.TestCase):
     def keys(self, **sampling):
         return StrataEngine.sampling_keys(sampling).split()
 
+    def test_config_seed_is_resolved_for_each_request(self):
+        from serve.server_parts.http_api import sampling_defaults_from_config
+
+        for seed in (-1, 7):
+            defaults = sampling_defaults_from_config({"sampling": {"seed": seed}})
+            for family in ("muse", "nemochonk", "ling32", "hy4", "inkling", "split"):
+                with self.subTest(family=family, seed=seed):
+                    with mock.patch("serve.server.time.time_ns", side_effect=[2**63, 2**64 - 1]):
+                        got = [StrataEngine.sampling_keys(defaults, **{family: True}).split() for _ in range(2)]
+                    self.assertEqual(got, [["seed=1"], [f"seed={2**63 - 1}"]] if seed == -1 else [["seed=7"]] * 2)
+                    self.assertEqual(defaults, {"seed": seed})
+
     def test_seed_fresh_on_minus_one(self):
         """`seed: -1` (standard convention) asks for a fresh seed: the engine gets a positive one, and two requests
         get different ones. No seed or 0 keeps the engine's own default, as before."""

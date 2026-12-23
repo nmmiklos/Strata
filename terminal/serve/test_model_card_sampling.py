@@ -68,6 +68,24 @@ class ModelCardSampling(unittest.TestCase):
         urllib.request.urlopen(req, timeout=10).read()
         return StrataEngine.sampling_keys(self.engine.sampling)
 
+    def test_muse_seed_follows_the_request_over_the_config(self):
+        from serve.server_parts.http_api import sampling_defaults_from_config
+
+        self.svc.model_arch = "muse-glimmer"
+        self.svc.sampling_defaults = sampling_defaults_from_config({"sampling": {"seed": -1}})
+        for request, want in (({}, -1), ({"seed": None}, -1), ({"seed": 0}, 0), ({"seed": 7}, 7)):
+            with self.subTest(request=request):
+                self.keys(**request)
+                self.assertEqual(self.engine.sampling["seed"], want)
+                keys = StrataEngine.sampling_keys(self.engine.sampling, muse=True)
+                values = [int(k[5:]) for k in keys.split() if k.startswith("seed=")]
+                if want == -1:
+                    self.assertEqual(len(values), 1)
+                    self.assertTrue(0 < values[0] < 2**63)
+                else:
+                    self.assertEqual(values, [want] if want else [])
+                self.assertEqual(self.svc.sampling_defaults, {"seed": -1})
+
     def test_tables(self):
         self.assertEqual(model_card_sampling("qwen4exp", True), {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
         self.assertEqual(model_card_sampling("qwen4exp", False),
