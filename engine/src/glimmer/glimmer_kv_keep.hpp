@@ -343,7 +343,7 @@ private:
             for (const KvCheckpoint& k : kept) b += k.bytes;
             return b;
         };
-        int recent = keep_recent, turns = keep_turns;
+        int recent = std::max(1, keep_recent), turns = keep_turns;    // the new copy is the last one of the list: it is not up for a choice
         while (static_cast<int>(kept.size()) > max_checkpoints || live() > budget) {
             const int d = checkpoint_to_drop(kept, recent, turns);
             if (d >= 0) kept.erase(kept.begin() + d);
@@ -359,7 +359,7 @@ private:
         }
         kept.clear();                            // gives the host RAM of the copies above back before the new one is made
         n.rings = c.save_kv(pos, false, with_draft);
-        if (n.rings) checkpoints.push_back(std::move(n));
+        if (n.rings) checkpoints.push_back(std::move(n));   // else the host has no RAM left: what was given up above stays given up
     }
 
     // Copies the live conversation to host RAM. `keep` is the parked one that is about to be fetched, or -1.

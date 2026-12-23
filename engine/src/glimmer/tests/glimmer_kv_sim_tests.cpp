@@ -135,6 +135,62 @@ static bool tight_budgets(const Shape& s, Policy p) {
     return ok;
 }
 
+// Lists made by hand: what a new copy does to the older ones where no run of the model engine comes by.
+static bool lists_by_hand() {
+    using Kind = CheckpointKind;
+    struct Cache {                                  // only sizes, no rows
+        std::vector<int32_t> cached_prompt;
+        int kv_valid_end = 0, target_sw_win = 16, target_swa_ring_cap = 24;
+        bool kv_corrupted = false;
+        int64_t target_swa_oldest = 0, draft_kv_oldest = 0, draft_kv_valid_from = 0;
+        size_t next = 0;                            // bytes of the next copy
+        size_t kv_range_bytes(int64_t, bool, bool) const { return next; }
+        std::shared_ptr<void> save_kv(int64_t, bool, bool) { return std::make_shared<int>(0); }
+        void load_kv(const void*) {}
+    };
+    struct Copy { int64_t pos; Kind kind; size_t bytes; };
+    std::vector<int32_t> prompt = {50, 9, 52};      // the system prompt ends at 3
+    prompt.resize(80, 1);
+    // `parked`: last use and bytes. The prompt is read from `begin` to its end and a copy of `next` bytes is asked for there: a head with begin = 0.
+    auto run = [&](size_t budget, const std::vector<Copy>& copies, const std::vector<std::pair<uint64_t, size_t>>& parked, int begin, size_t next, int recent = 2) {
+        Cache c;
+        KvKeeper k;
+        k.budget = budget;
+        k.keep_recent = recent;
+        k.min_gain = 1;
+        k.start_id = 50; k.user_id = 51; k.end_id = 52;
+        k.prepare(c, prompt, false, nullptr);
+        for (const Copy& x : copies) {
+            KvCheckpoint p;
+            p.pos = x.pos; p.kind = x.kind; p.bytes = x.bytes; p.rings = std::make_shared<int>(0);
+            k.checkpoints.push_back(p);
+        }
+        for (const auto& [last_use, bytes] : parked) {
+            ParkedConversation e;
+            e.last_use = last_use; e.row_bytes = e.bytes = bytes;
+            k.parked.push_back(e);
+        }
+        c.next = next;
+        k.rows_done(c, begin, static_cast<int>(prompt.size()));
+        return k;
+    };
+    auto is = [](const KvKeeper& k, const std::vector<Copy>& want) {
+        return std::equal(k.checkpoints.begin(), k.checkpoints.end(), want.begin(), want.end(),
+                          [](const KvCheckpoint& a, const Copy& b) { return a.pos == b.pos && a.kind == b.kind && a.bytes == b.bytes; });
+    };
+    const Copy head{40, Kind::Head, 40}, turn{60, Kind::UserTurn, 120}, same{80, Kind::UserTurn, 120};
+    bool ok = is(run(300, {head, same}, {}, 8, 130), {head, {80, Kind::UserTurn, 130}});      // the same place again: one copy, the more important kind
+    ok = ok && is(run(190, {head, turn}, {}, 0, 200), {head, turn});                          // a new head that does not fit: the old one is still the head
+    ok = ok && is(run(500, {head, turn}, {}, 0, 200), {{40, Kind::PromptEnd, 40}, {60, Kind::PromptEnd, 120}, {80, Kind::Head, 200}});
+    ok = ok && is(run(170, {head}, {}, 8, 130), {head, {80, Kind::PromptEnd, 130}}) && is(run(169, {head}, {}, 8, 130), {head});     // fits exactly, one byte short
+    const KvKeeper k = run(700, {head}, {{5, 220}, {2, 220}, {9, 220}}, 8, 100);              // one parked conversation has to go: the one not used for longest
+    ok = ok && is(k, {head, {80, Kind::PromptEnd, 100}}) && k.parked.size() == 2 && k.parked[0].last_use == 5 && k.parked[1].last_use == 9;
+    // the newest copy is never the one to go, whatever keep_recent says
+    ok = ok && is(run(420, {{20, Kind::PromptEnd, 100}, {40, Kind::PromptEnd, 100}, {75, Kind::PromptEnd, 100}}, {}, 8, 150, 0),
+                  {{40, Kind::PromptEnd, 100}, {75, Kind::PromptEnd, 100}, {80, Kind::PromptEnd, 150}});
+    return ok && is(run(50, {}, {}, 8, 100, 0), {});
+}
+
 // What happens to the copies when the caches are lost or written by a call without a prompt. No random run does that while copies exist.
 static bool caches_lost(const Shape& s, const Policy& p) {
     auto ask = [](Engine& e, const std::vector<int32_t>& prompt, std::vector<int32_t> gen) {
@@ -223,6 +279,11 @@ int main() {
         std::printf("[%s] tight budgets: no parked conversation is given up for a copy that does not fit, the newest copy replaces older ones, "
                     "a conversation that became too large keeps its older state\n",
                     ok ? "PASS" : "FAIL");
+    }
+    {
+        const bool ok = lists_by_hand();
+        bad += !ok;
+        std::printf("[%s] lists by hand: the same place twice, a new head that does not fit, an exact fit, the parked conversation that goes first\n", ok ? "PASS" : "FAIL");
     }
     {
         const bool ok = caches_lost(small, full);
