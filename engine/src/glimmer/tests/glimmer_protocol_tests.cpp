@@ -933,16 +933,14 @@ static void test_kv_retention() {
 
     // Case 22: parked conversations
     {
-        auto parked = [](std::vector<int32_t> ids, uint64_t last_use, size_t bytes) {
+        auto parked = [](std::vector<int32_t> ids) {
             ParkedConversation c;
             c.target_oldest = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - 3072);
             c.draft_floor = std::max<int64_t>(0, static_cast<int64_t>(ids.size()) - 2080);
             c.ids = std::move(ids);
-            c.last_use = last_use;
-            c.bytes = bytes;
             return c;
         };
-        std::vector<ParkedConversation> list = {parked(make_tokens(20000), 5, 300), parked(make_tokens(9000, 70000), 9, 200)};
+        std::vector<ParkedConversation> list = {parked(make_tokens(20000)), parked(make_tokens(9000, 70000))};
         auto prompt = make_tokens(20500);
         CHECK_EQ(choose_parked(prompt, 0, list, win, cap, 256, nullptr), 0, "case22 the conversation this prompt continues");
         CHECK_EQ(choose_parked(prompt, 19900, list, win, cap, 256, nullptr), -1, "case22 not worth a copy for 100 tokens");
@@ -953,16 +951,19 @@ static void test_kv_retention() {
         edited.push_back(1);
         CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr), -1, "case22 a rewind its rings cannot serve");
         list[0].checkpoints = {checkpoint(11500)};
-        CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr), 0, "case22 its own checkpoint can");
+        ResumePlan plan;
+        CHECK_EQ(choose_parked(edited, 0, list, win, cap, 256, nullptr, &plan), 0, "case22 its own checkpoint can");
+        CHECK_TRUE(plan.source == 0 && plan.cached == 11500, "case22 and the plan says so");
 
-        bool fits = false;
-        CHECK_TRUE(parked_to_evict(list, 400, 1000, -1, fits).empty() && fits, "case22 room for one more");
-        auto out = parked_to_evict(list, 700, 1000, -1, fits);
-        CHECK_TRUE(fits && out.size() == 1 && out[0] == 0, "case22 the least recently used goes first");
-        out = parked_to_evict(list, 700, 1000, 0, fits);
-        CHECK_TRUE(fits && out.size() == 1 && out[0] == 1, "case22 never the one about to come back");
-        out = parked_to_evict(list, 800, 1000, 0, fits);
-        CHECK_TRUE(!fits && out.empty(), "case22 too large: nothing is given up for it");
+        // what a checkpoint is worth: the tokens down to the one below it, nothing if the one above it or the rings of the conversation serve its place, too
+        const std::vector<KvCheckpoint> cps = {checkpoint(9000, CheckpointKind::Head), checkpoint(30000), checkpoint(50000), checkpoint(51000), checkpoint(53000)};
+        const SwaRing rings{win, cap, 54000 - cap};
+        CHECK_EQ(tokens_saved(cps, 0, rings), 9000, "case22 the lowest one saves everything below it");
+        CHECK_EQ(tokens_saved(cps, 1, rings), 21000, "case22 one in the middle, the tokens since the one before");
+        CHECK_EQ(tokens_saved(cps, 2, rings), 0, "case22 1,000 tokens below the next one: that one serves both places");
+        CHECK_EQ(tokens_saved(cps, 3, rings), 1000, "case22 2,000 tokens below the next one");
+        CHECK_EQ(tokens_saved(cps, 4, rings), 0, "case22 the rings of the conversation itself still reach this place");
+        CHECK_EQ(tokens_saved(cps, 4, {win, cap, 55000 - cap}), 2000, "case22 1,000 tokens later they do not");
 
         CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76999, 1024), "case22 the same prompt again: the discarded reply is not kept");
         CHECK_TRUE(!worth_parking(77000 + 3000, 77000, 76900, 1024), "case22 the last message edited");

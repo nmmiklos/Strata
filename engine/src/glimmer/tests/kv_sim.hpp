@@ -316,7 +316,7 @@ private:
     }
 
     ResumePlan prepare_retained(const Request& q, const std::function<int(int)>& clamp, Outcome& o) {
-        const auto before = keeper.checkpoints;
+        const auto before = p.bug_no_trim ? keeper.checkpoints : std::vector<KvCheckpoint>{};   // held here, a copy would keep its host RAM
         const KvPrepared r = keeper.prepare(*this, q.prompt, true, p.bug_clamp_after ? std::function<int(int)>{} : clamp);
         if (p.bug_no_trim) keeper.checkpoints = before;
         o.matched = r.matched;

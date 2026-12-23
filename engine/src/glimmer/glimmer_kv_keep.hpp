@@ -173,6 +173,14 @@ inline int checkpoint_to_drop(const std::vector<KvCheckpoint>& list, int keep_re
     return best;
 }
 
+// How many tokens have to be read again when checkpoint i is gone and a prompt comes back to its place: those from the checkpoint below it on. None if the
+// one above it covers that place, too, or `rings`, those of the conversation itself.
+inline int64_t tokens_saved(const std::vector<KvCheckpoint>& list, size_t i, const SwaRing& rings) {
+    const int64_t pos = list[i].pos;
+    if (swa_can_resume(rings, pos) || (i + 1 < list.size() && swa_can_resume({rings.window, rings.cap, list[i + 1].target_oldest}, pos))) return 0;
+    return pos - (i > 0 ? list[i - 1].pos : 0);
+}
+
 // A whole conversation in host RAM.
 struct ParkedConversation {
     std::vector<int32_t> ids;
@@ -181,8 +189,6 @@ struct ParkedConversation {
     std::vector<KvCheckpoint> checkpoints; // moved along: they are in host RAM already
     std::shared_ptr<void> rows;            // rows [0, ids.size()) of the global layers, and all rings
     size_t row_bytes = 0;
-    size_t bytes = 0;                      // with its checkpoints
-    uint64_t last_use = 0;
 };
 
 inline int shared_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
@@ -200,38 +206,19 @@ inline bool worth_parking(int held, int last_prompt, int stays, int min_loss) {
     return (other ? held : std::min(held, last_prompt)) - stays >= min_loss;
 }
 
-// The parked conversation that saves at least `min_gain` tokens compared with going on from the live one; -1: none.
+// The parked conversation that saves at least `min_gain` tokens compared with going on from the live one; -1: none. `plan`: how to go on from it.
 inline int choose_parked(const std::vector<int32_t>& prompt, int live_cached, const std::vector<ParkedConversation>& parked, int window, int cap,
-                         int min_gain, const std::function<int(int)>& clamp_fn) {
+                         int min_gain, const std::function<int(int)>& clamp_fn, ResumePlan* plan = nullptr) {
     int best = -1, best_cached = live_cached + std::max(1, min_gain) - 1;
     for (size_t i = 0; i < parked.size(); ++i) {
         const int matched = std::min(shared_prefix(prompt, parked[i].ids), static_cast<int>(prompt.size()) - 1);
-        const int cached = plan_resume(matched, {window, cap, parked[i].target_oldest}, parked[i].draft_floor, parked[i].checkpoints, clamp_fn,
-                                       min_gain).cached;
-        if (cached > best_cached) { best = static_cast<int>(i); best_cached = cached; }
+        const ResumePlan r = plan_resume(matched, {window, cap, parked[i].target_oldest}, parked[i].draft_floor, parked[i].checkpoints, clamp_fn, min_gain);
+        if (r.cached <= best_cached) continue;
+        best = static_cast<int>(i);
+        best_cached = r.cached;
+        if (plan) *plan = r;
     }
     return best;
-}
-
-// Parked conversations to give up, least recently used first, so that `need` more bytes fit into `budget`. `keep` (an index, or -1) is about to be
-// restored and stays. fits == false: do not park, nothing is given up.
-inline std::vector<int> parked_to_evict(const std::vector<ParkedConversation>& parked, size_t need, size_t budget, int keep, bool& fits) {
-    std::vector<int> order, out;
-    size_t used = 0;
-    for (size_t i = 0; i < parked.size(); ++i) {
-        used += parked[i].bytes;
-        if (static_cast<int>(i) != keep) order.push_back(static_cast<int>(i));
-    }
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        return parked[static_cast<size_t>(a)].last_use < parked[static_cast<size_t>(b)].last_use;
-    });
-    for (size_t k = 0; k < order.size() && used + need > budget; ++k) {
-        out.push_back(order[k]);
-        used -= parked[static_cast<size_t>(order[k])].bytes;
-    }
-    fits = used + need <= budget;
-    if (!fits) out.clear();
-    return out;
 }
 
 // What KvKeeper::prepare() did.
@@ -258,7 +245,7 @@ public:
     int min_gain = 256;                      // ... and copy back only if it saves this many
     int32_t start_id = kGlimmerStartId, user_id = kGlimmerUserId, end_id = -1;  // "<|start|>user" begins a user turn, end_id ends a message
     std::vector<KvCheckpoint> checkpoints;   // of the live conversation, ascending positions
-    std::vector<ParkedConversation> parked;
+    std::vector<ParkedConversation> parked;  // the one not used for longest first
 
     // match_prefix_ids() with the copies: cuts the caches back to the longest start of `ids` whose rows are all there, in the caches or in a copy.
     // plan.cached is its length. Call it once per request, after everything that can refuse the request, and report the rest of the prompt with
@@ -272,14 +259,16 @@ public:
                                  std::max(c.draft_kv_oldest, c.draft_kv_valid_from), checkpoints, clamp_fn, min_gain);
         };
         plan_live();
-        int k = reuse ? choose_parked(ids, r.plan.cached, parked, c.target_sw_win, c.target_swa_ring_cap, min_gain, clamp_fn) : -1;
+        ResumePlan there;
+        int k = reuse ? choose_parked(ids, r.plan.cached, parked, c.target_sw_win, c.target_swa_ring_cap, min_gain, clamp_fn, &there) : -1;
+        const int from_copy = k >= 0 ? there.source : r.plan.source;
+        needed_ = from_copy < 0 ? KvCheckpoint{} : (k >= 0 ? parked[static_cast<size_t>(k)].checkpoints : checkpoints)[static_cast<size_t>(from_copy)];
         const int held = c.kv_corrupted ? 0 : static_cast<int>(c.cached_prompt.size());
         const int stays = k >= 0 ? shared_prefix(c.cached_prompt, parked[static_cast<size_t>(k)].ids) : r.plan.cached;
         if (worth_parking(held, last_prompt_, stays, min_loss) && park(c, k)) r.parked = held;
-        if (k >= 0) {
-            r.fetched = fetch(c, k);
-            plan_live();
-        }
+        needed_ = {};
+        if (k >= 0) r.fetched = fetch(c, k);
+        plan_live();                                              // another conversation, or fewer checkpoints than before
         if (r.plan.source >= 0) {
             const KvCheckpoint& from = checkpoints[static_cast<size_t>(r.plan.source)];
             c.load_kv(from.rings.get());
@@ -331,7 +320,40 @@ private:
     int prompt_len_ = 0;    // of the prompt that is being read; 0: rows come from calls with an explicit position, their tokens are unknown
     int last_prompt_ = 0;   // of the last prompt; what follows it in the caches is a reply
     std::vector<CheckpointMark> marks_;
-    uint64_t clock_ = 0;
+    KvCheckpoint needed_;   // while prepare() makes room: the copy it goes on from
+
+    // Makes room for `need` more bytes. A checkpoint takes as much host RAM as the rows of a conversation of 40,000 tokens, so what goes first is
+    // whatever saves the least reading per byte: a checkpoint of any conversation, or the parked conversation that was not used for longest. That one may
+    // never come back, so its tokens count half. parked[keep] is about to be fetched and stays, and so does needed_; when both fit next to `need`, so
+    // does the result. `live`: the rings of the live conversation as they are now, which the new copy is made from.
+    void make_room(size_t need, int& keep, const SwaRing& live) {
+        while (bytes() + need > budget) {
+            std::vector<KvCheckpoint>* from = nullptr;
+            size_t at = 0;
+            double least = std::numeric_limits<double>::infinity();
+            auto look = [&](std::vector<KvCheckpoint>& list, int64_t oldest) {
+                for (size_t i = 0; i < list.size(); ++i) {
+                    if (list[i].rings == needed_.rings) continue;
+                    const double worth = static_cast<double>(tokens_saved(list, i, {live.window, live.cap, oldest})) / static_cast<double>(list[i].bytes);
+                    if (worth < least) { least = worth; from = &list; at = i; }
+                }
+            };
+            for (ParkedConversation& e : parked) look(e.checkpoints, e.target_oldest);
+            look(checkpoints, live.oldest);
+            const size_t old = keep == 0 ? 1 : 0;
+            if (old < parked.size()) {
+                size_t all = parked[old].row_bytes;
+                for (const KvCheckpoint& k : parked[old].checkpoints) all += k.bytes;
+                if (0.5 * static_cast<double>(parked[old].ids.size()) / static_cast<double>(all) <= least) {
+                    parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(old));
+                    if (keep > static_cast<int>(old)) --keep;
+                    continue;
+                }
+            }
+            if (!from) return;
+            from->erase(from->begin() + static_cast<std::ptrdiff_t>(at));
+        }
+    }
 
     template <class Cache>
     void take(Cache& c, int pos, CheckpointKind kind, bool with_draft) {
@@ -367,10 +389,9 @@ private:
         if (live() > budget) return;
         kept.pop_back();
         checkpoints.swap(kept);
-        while (!parked.empty() && bytes() + n.bytes > budget) {     // ... then among the parked ones
-            parked.erase(std::min_element(parked.begin(), parked.end(), [](const auto& a, const auto& b) { return a.last_use < b.last_use; }));
-        }
         kept.clear();                            // gives the memory of the copies above back before the new one is made
+        int none = -1;
+        make_room(n.bytes, none, {c.target_sw_win, c.target_swa_ring_cap, c.target_swa_oldest});     // ... then among all of them
         n.rings = c.save_kv(pos, false, with_draft);
         if (n.rings) checkpoints.push_back(std::move(n));   // else the host has no RAM left: what was given up above stays given up
     }
@@ -387,21 +408,16 @@ private:
         e.ids = c.cached_prompt;
         e.target_oldest = c.target_swa_oldest;
         e.draft_floor = std::max(c.draft_kv_oldest, c.draft_kv_valid_from);
-        e.checkpoints = checkpoints;
-        e.last_use = ++clock_;
         const int64_t rows = static_cast<int64_t>(e.ids.size());
-        e.row_bytes = e.bytes = c.kv_range_bytes(rows, true, true);
-        for (const KvCheckpoint& k : e.checkpoints) e.bytes += k.bytes;
-        bool fits = false;
-        parked_to_evict(parked, e.bytes, budget, keep, fits);
-        if (!fits) return false;                                          // then an older state of it is still worth keeping
+        e.row_bytes = c.kv_range_bytes(rows, true, true);
+        const size_t stays = needed_.bytes + (keep >= 0 ? parked[static_cast<size_t>(keep)].row_bytes : 0);
+        if (stays + e.row_bytes > budget) return false;                   // then an older state of it is still worth keeping
         for (int i = static_cast<int>(parked.size()) - 1; i >= 0; --i) {  // an older state of the same conversation adds (almost) nothing
             const std::vector<int32_t>& ids = parked[static_cast<size_t>(i)].ids;
             if (i != keep && static_cast<int>(ids.size()) - shared_prefix(ids, e.ids) < min_loss) drop(i);
         }
-        std::vector<int> out = parked_to_evict(parked, e.bytes, budget, keep, fits);
-        std::sort(out.rbegin(), out.rend());
-        for (int i : out) drop(i);
+        make_room(e.row_bytes, keep, {c.target_sw_win, c.target_swa_ring_cap, c.target_swa_oldest});
+        e.checkpoints = checkpoints;
         e.rows = c.save_kv(rows, true, true);
         if (!e.rows) return false;
         parked.push_back(std::move(e));
