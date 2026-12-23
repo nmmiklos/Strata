@@ -10,6 +10,7 @@
 #endif
 
 #include "glimmer_hip_compat.hpp"
+#include "glimmer_hip_decode_attn.cuh"
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
@@ -366,6 +367,7 @@ struct DeviceWorkspace {
     int sm_count = 0;
     bool is_uma = false;
     bool has_wmma = false;
+    bool is_rdna4 = false;
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     cudaStream_t stream = nullptr;
     CudaEventGuard ev_emb_h2d;
@@ -689,6 +691,7 @@ struct GlimmerEngine::Impl {
     int kv_splits_t1 = 64;
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
+    bool use_wmma_decode_attn = true;  // RDNA4, T = 1..16; GLIMMER_DECODE_ATTN=fp32 keeps the FP32 split-KV kernels
     bool disable_tc16 = false;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
@@ -1061,6 +1064,9 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
         }
+        if (const char* e = std::getenv("GLIMMER_DECODE_ATTN"); e && *e) {
+            use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
+        }
         if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_GEMM_PREFETCH"); e && *e) hip_wmma::detail::g_gemm_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
@@ -1427,6 +1433,7 @@ struct GlimmerEngine::Impl {
             w.sm_minor = prop.minor;
             w.sm_count = prop.multiProcessorCount;
             w.has_wmma = hip_compat::gcn_has_wmma(prop.gcnArchName);
+            w.is_rdna4 = hip_compat::gcn_is_rdna4(prop.gcnArchName);
             const bool is_uma_w = (prop.integrated != 0) || hip_compat::gcn_is_rdna35(prop.gcnArchName);
             w.arch_class = classify_hip_arch(prop.gcnArchName, is_uma_w);
             w.is_uma = (prop.integrated != 0);
@@ -2631,6 +2638,23 @@ struct GlimmerEngine::Impl {
                 static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
                 w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                 sw_win, kv_cap, attn_scale, w.stream)) {
+            return;
+        }
+
+        // 2b. RDNA4 FP16 WMMA Split-KV (decode and verify, T = 1..16).
+        if (do_split && use_wmma_decode_attn && w.is_rdna4 && (lkv == KvMode::Q4_1 || lkv == KvMode::Fp16)) {
+            const int n_sp = (lkv == KvMode::Q4_1)
+                ? hip_da::launch_gqa_split_wmma<hip_da::FmtQ41>(
+                      w.q, reinterpret_cast<const uint8_t*>(w.cache_k8[l]), reinterpret_cast<const uint8_t*>(w.cache_v8[l]),
+                      w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                      sw_win, kv_cap, true, attn_scale, w.stream)
+                : hip_da::launch_gqa_split_wmma<hip_da::FmtF16>(
+                      w.q, reinterpret_cast<const __half*>(w.cache_k[l]), reinterpret_cast<const __half*>(w.cache_v[l]),
+                      w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                      sw_win, kv_cap, true, attn_scale, w.stream);
+            kernels::launch_gqa_split_reduce(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
+                T, cfg.n_head, cfg.head_dim, n_sp, n_sp, w.stream);
             return;
         }
 
