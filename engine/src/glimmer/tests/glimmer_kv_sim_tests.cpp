@@ -102,6 +102,23 @@ static bool tight_budgets(const Shape& s, Policy p) {
         }
         ok = ok && e.errors == 0;
     }
+    {   // a grew from 7 to 107 tokens, now it is too large: its older state stays. (It was read again, a gain of 7 tokens was not enough.)
+        p.keep.budget = 400;
+        p.keep.min_gain = 50;
+        p.verify_best = false;                                                 // the search does not know such a limit
+        Engine e(s, p);
+        std::vector<int32_t> other = {start, 7, eot, 3}, grown = {start, 9, 1, 2, eot, 3, 1};
+        ask(e, grown, {});
+        ok = ok && ask(e, other, {}).parked_out;
+        grown.resize(107, 1);
+        ok = ok && !ask(e, grown, {}).parked_in;
+        ok = ok && !ask(e, other, {}).parked_out;
+        grown.resize(8);
+        e.keeper.min_gain = 3;
+        const Outcome o = ask(e, grown, {});
+        ok = ok && o.parked_in && o.cached == 7;
+        ok = ok && e.errors == 0;
+    }
     return ok;
 }
 
@@ -149,7 +166,8 @@ int main() {
     {
         const bool ok = tight_budgets(small, full);
         bad += !ok;
-        std::printf("[%s] tight budgets: no parked conversation is given up for a copy that does not fit, the newest copy replaces older ones\n",
+        std::printf("[%s] tight budgets: no parked conversation is given up for a copy that does not fit, the newest copy replaces older ones, "
+                    "a conversation that became too large keeps its older state\n",
                     ok ? "PASS" : "FAIL");
     }
     auto broken = [&](const char* name, bool Policy::*flag) {

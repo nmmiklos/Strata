@@ -377,13 +377,14 @@ private:
         const int64_t rows = static_cast<int64_t>(e.ids.size());
         e.row_bytes = e.bytes = c.kv_range_bytes(rows, true, true);
         for (const KvCheckpoint& k : e.checkpoints) e.bytes += k.bytes;
+        bool fits = false;
+        parked_to_evict(parked, e.bytes, budget, keep, fits);
+        if (!fits) return false;                                          // then an older state of it is still worth keeping
         for (int i = static_cast<int>(parked.size()) - 1; i >= 0; --i) {  // an older state of the same conversation adds (almost) nothing
             const std::vector<int32_t>& ids = parked[static_cast<size_t>(i)].ids;
             if (i != keep && static_cast<int>(ids.size()) - shared_prefix(ids, e.ids) < min_loss) drop(i);
         }
-        bool fits = false;
         std::vector<int> out = parked_to_evict(parked, e.bytes, budget, keep, fits);
-        if (!fits) return false;
         std::sort(out.rbegin(), out.rend());
         for (int i : out) drop(i);
         e.rows = c.save_kv(rows, true, true);
