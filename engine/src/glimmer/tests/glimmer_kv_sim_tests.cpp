@@ -68,12 +68,49 @@ static Totals fuzz(const Shape& s, Policy p, int sessions, int requests, uint32_
     return t;
 }
 
+// Too small a budget for everything: what is given up for what?
+static bool tight_budgets(const Shape& s, Policy p) {
+    const int32_t start = s.start_id, eot = s.eot_id;
+    std::vector<int32_t> a = {start, 9, 1, 2, eot, 3}, b = {start, 8, eot};    // system prompts of 5 and 3 tokens
+    b.resize(33, 1);
+    p.keep.min_gain = 3;                                                       // the first token, which both share, is not worth a copy
+    auto ask = [](Engine& e, std::vector<int32_t> prompt, std::vector<int32_t> gen) {
+        Request q;
+        q.prompt = std::move(prompt);
+        q.gen = std::move(gen);
+        return e.run(q);
+    };
+    bool ok = true;
+    {   // a parked with its copy: 119 bytes, the first copy of b: 40, the one at the end of b: 160. The last one does not fit with the first, so a stays.
+        p.keep.budget = 170;
+        Engine e(s, p);
+        ask(e, a, {1, 2});
+        ok = ok && ask(e, b, {1, 2}).parked_out && e.keeper.parked.size() == 1 && e.keeper.checkpoints.size() == 1;
+        a.insert(a.end(), {1, 2, 3});
+        const Outcome o = ask(e, a, {1});
+        ok = ok && o.parked_in && o.cached == 7;
+        ok = ok && e.errors == 0;
+    }
+    {   // room for the first copy and one more: the newest one
+        p.keep.budget = 210;
+        Engine e(s, p);
+        for (int turn = 0; turn < 4; ++turn) {
+            ask(e, b, {1, 2});
+            ok = ok && e.keeper.checkpoints.size() == 2 && e.keeper.checkpoints.front().kind == CheckpointKind::Head &&
+                 e.keeper.checkpoints.back().pos == static_cast<int64_t>(b.size());
+            b.resize(b.size() + 30, 1);
+        }
+        ok = ok && e.errors == 0;
+    }
+    return ok;
+}
+
 int main() {
-    Shape small;                                    // the real proportions, a thousand times smaller
-    small.window = 8; small.chunk = 4; small.cap = 12;
-    small.dwindow = 8; small.block = 2; small.dcap = 12;
+    Shape small;                                    // the engine's proportions, about a hundred times smaller: the drafter's ring has the least room
+    small.window = 16; small.chunk = 8; small.cap = 24;
+    small.dwindow = 16; small.block = 2; small.dcap = 20;
     small.max_ctx = 400; small.start_id = 50; small.user_id = 51; small.eot_id = 52;
-    small.target_ring_bytes = 120; small.draft_ring_bytes = 40; small.global_row_bytes = 4;
+    small.target_row_bytes = 5; small.draft_row_bytes = 2; small.global_row_bytes = 4;
 
     std::vector<std::pair<std::string, Policy>> policies(6);
     policies[0].first = "today";
@@ -85,7 +122,7 @@ int main() {
     for (auto& e : policies) {
         Policy& p = e.second;
         p.verify_best = true;
-        p.min_gap = 16; p.max_checkpoints = 8; p.keep_recent = 2; p.keep_turns = 1; p.min_loss = 1; p.min_gain = 1; p.park_budget = 5000;
+        p.keep.max_checkpoints = 8; p.keep.min_loss = 1; p.keep.min_gain = 1; p.keep.budget = 5000;
     }
     int bad = 0;
     auto show = [&](const std::string& name, const Totals& t, bool want_errors) {
@@ -101,6 +138,20 @@ int main() {
         for (const auto& e : policies) show(e.first + (dflash ? "" : ", no drafter"), fuzz(s, e.second, 300, 60, 1000, 300), false);
     }
     const Policy full = policies[4].second;
+    {
+        Policy p = full;
+        p.keep.budget = 900;
+        show("small budget", fuzz(small, p, 300, 60, 2000, 300), false);
+        p = full;
+        p.no_ram_every = 3;
+        show("host RAM often short", fuzz(small, p, 300, 60, 3000, 300), false);
+    }
+    {
+        const bool ok = tight_budgets(small, full);
+        bad += !ok;
+        std::printf("[%s] tight budgets: no parked conversation is given up for a copy that does not fit, the newest copy replaces older ones\n",
+                    ok ? "PASS" : "FAIL");
+    }
     auto broken = [&](const char* name, bool Policy::*flag) {
         Policy p = full;
         p.*flag = true;
@@ -115,9 +166,11 @@ int main() {
     Shape real;
     real.user_id = 1556; real.max_ctx = 40000;
     Policy p = full;
-    p.verify_best = false; p.min_gap = 8192; p.max_checkpoints = 8; p.keep_recent = 3; p.keep_turns = 2; p.min_loss = 256; p.min_gain = 256;
-    p.park_budget = size_t(3) << 30;
+    p.verify_best = false;
+    p.keep = KvKeeper{};                            // the engine's settings
     show("real shape, a+a2+b+c", fuzz(real, p, 6, 40, 5000, 36000), false);
+    p.no_ram_every = 3;
+    show("real shape, host RAM often short", fuzz(real, p, 6, 40, 6000, 36000), false);
     Policy today;
     show("real shape, today", fuzz(real, today, 6, 40, 5000, 36000), false);
     std::printf(bad ? "[glimmer_kv_sim_tests] %d FAILED\n" : "[glimmer_kv_sim_tests] ALL PASSED\n", bad);

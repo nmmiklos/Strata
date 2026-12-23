@@ -1,5 +1,5 @@
 #pragma once
-// kv_sim.hpp - a ring-exact model of the engine's KV caches for the retention rules in glimmer_protocol.hpp.
+// kv_sim.hpp - a ring-exact model of the engine's KV caches for KvKeeper (glimmer_kv_keep.hpp), which it drives like the engine does.
 //
 // Every cache row carries (position, hash of all tokens up to it).  Before a pass the model checks every row that pass
 // would read, so a wrong reuse decision, a stale checkpoint or a ring overwrite is an error, not a silent difference.
@@ -7,7 +7,7 @@
 // (image spans as passes of their own), tap window, drafting rounds of block_size rows, rejected drafts left in the rings,
 // cached_prompt = prompt + generated[:-1].
 
-#include "../glimmer_protocol.hpp"
+#include "../glimmer_kv_keep.hpp"
 
 #include <random>
 #include <set>
@@ -24,7 +24,7 @@ struct Shape {
     int max_ctx = 131072;
     bool dflash = true;
     int32_t start_id = 200022, user_id = -7, eot_id = 200008;
-    size_t target_ring_bytes = 122683392, draft_ring_bytes = 42598400, global_row_bytes = 4160;
+    size_t target_row_bytes = 39936, draft_row_bytes = 20480, global_row_bytes = 4160;
 };
 
 struct Policy {
@@ -32,12 +32,11 @@ struct Policy {
     bool a2 = false;   // keep the finished chunks when a prefill is cancelled
     bool b = false;    // ring checkpoints
     bool c = false;    // parked conversations
-    int min_gap = 8192, keep_recent = 3, keep_turns = 2, max_checkpoints = 8;
-    int min_loss = 256, min_gain = 256;            // park / fetch only for that many tokens
-    size_t park_budget = size_t(4) << 30;
+    KvKeeper keep;                                 // its settings; the engine's by default
     bool verify_best = false;                      // compare every plan with an exhaustive search by row contents
     // deliberate mistakes, to prove that the checks can fail
     bool bug_no_trim = false, bug_slack = false, bug_clamp_after = false, bug_floor = false;
+    int no_ram_every = 0;                          // every n-th copy finds no room
 };
 
 struct Request {
@@ -59,8 +58,7 @@ struct Outcome {
 struct Cell { int64_t pos = -1; uint64_t hash = 0; };
 constexpr uint64_t kJunk = 0xBADull;               // a row of a rejected draft, or of the drafter's own guess
 
-struct Rings { std::vector<Cell> target, draft; }; // draft empty: not copied
-struct Rows { std::vector<uint64_t> global; Rings rings; };
+struct Copy { std::vector<Cell> target, draft; std::vector<uint64_t> global; size_t bytes = 0; }; // draft or global empty: not copied
 
 class Engine {
 public:
@@ -73,14 +71,40 @@ public:
     std::vector<int32_t> cached_prompt;
     int kv_valid_end = 0;
     bool kv_corrupted = false;
+    int target_sw_win = 0, target_swa_ring_cap = 0;
     int64_t target_swa_oldest = 0, draft_kv_oldest = 0, draft_kv_valid_from = 0;
-    std::vector<KvCheckpoint> checkpoints;
-    std::vector<ParkedConversation> parked;
+    KvKeeper keeper;
 
     Engine(Shape shape, Policy policy, uint32_t seed = 1)
-        : s(shape), p(policy), global_(static_cast<size_t>(shape.max_ctx), 0),
-          rings_{std::vector<Cell>(static_cast<size_t>(shape.cap)), std::vector<Cell>(static_cast<size_t>(shape.dcap))},
-          rng_(seed) {}
+        : s(shape), p(policy), target_sw_win(shape.window), target_swa_ring_cap(shape.cap), keeper(policy.keep),
+          global_(static_cast<size_t>(shape.max_ctx), 0), target_(static_cast<size_t>(shape.cap)), draft_(static_cast<size_t>(shape.dcap)), rng_(seed) {
+        keeper.start_id = s.start_id;
+        keeper.user_id = s.user_id;
+        keeper.end_id = s.eot_id;
+        if (!p.c) keeper.min_loss = INT32_MAX;     // nothing is worth parking
+    }
+
+    // ---- what KvKeeper needs of an engine
+    size_t kv_range_bytes(int64_t rows, bool global, bool draft) const {
+        auto part = [rows](int64_t cap, size_t row_bytes) { return static_cast<size_t>(std::min(rows, cap)) * row_bytes; };
+        return part(s.cap, s.target_row_bytes) + (draft && s.dflash ? part(s.dcap, s.draft_row_bytes) : 0) + (global ? part(rows, s.global_row_bytes) : 0);
+    }
+    std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
+        if (p.no_ram_every > 0 && ++saves_ % p.no_ram_every == 0) return nullptr;
+        auto c = std::make_shared<Copy>();
+        c->target = target_;
+        if (draft && s.dflash) c->draft = draft_;
+        if (global) c->global.assign(global_.begin(), global_.begin() + static_cast<std::ptrdiff_t>(rows));
+        copied_out_ += c->bytes = kv_range_bytes(rows, global, draft);
+        return c;
+    }
+    void load_kv(const void* copy) {
+        const Copy& c = *static_cast<const Copy*>(copy);
+        target_ = c.target;
+        if (!c.draft.empty()) draft_ = c.draft;
+        std::copy(c.global.begin(), c.global.end(), global_.begin());
+        copied_in_ += c.bytes;
+    }
 
     Outcome run(const Request& q) {
         Outcome o;
@@ -101,7 +125,7 @@ public:
         std::string before;                                                  // for the message below
         if (best >= 0) {
             before = "; live 0.." + std::to_string(o.held) + " from row " + std::to_string(target_swa_oldest) + ", copies";
-            for (const auto& c : checkpoints) before += " " + std::to_string(c.pos) + "(" + std::to_string(c.target_oldest) + ")";
+            for (const auto& c : keeper.checkpoints) before += " " + std::to_string(c.pos) + "(" + std::to_string(c.target_oldest) + ")";
             for (const auto& im : q.images) before += " image " + std::to_string(im.first) + ".." + std::to_string(im.second);
             before += ", shared " + std::to_string(kv_corrupted ? 0 : shared_prefix(cached_prompt, q.prompt)) + " of " + std::to_string(n);
         }
@@ -122,8 +146,6 @@ public:
 
         // ---- read the rest of the prompt
         const int tap_start = s.dflash && s.dwindow > 0 ? std::max(0, n - s.dwindow) : 0;
-        std::vector<CheckpointMark> marks;
-        if (p.b) marks = checkpoint_marks(q.prompt, s.start_id, s.user_id, s.eot_id);
         int pos = plan.cached;
         for (const MultimodalSegment& seg : mm.segments) {
             if (seg.end_pos <= pos) continue;
@@ -138,9 +160,7 @@ public:
                 if (s.dflash && !taps) draft_kv_valid_from = std::max<int64_t>(draft_kv_valid_from, pos + m);
                 target_pass(pos, m, h, m);
                 if (taps) draft_write(pos, m, &h);
-                CheckpointKind kind{};
-                if (p.b && want_checkpoint(pos, pos + m, n, checkpoints.empty() ? 0 : checkpoints.back().pos, p.min_gap, marks, kind, s.cap - s.window))
-                    take_checkpoint(pos + m, kind, pos + m >= n, o);
+                if (p.b) keeper.rows_done(*this, pos, pos + m);
                 pos += m;
                 kv_valid_end = pos;
                 if (q.cancel_at >= 0 && pos >= q.cancel_at) {
@@ -174,7 +194,7 @@ public:
 
     void invalidate() {
         cached_prompt.clear();
-        checkpoints.clear();
+        keeper.forget_live();
         target_swa_oldest = draft_kv_oldest = draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
@@ -182,9 +202,10 @@ public:
 
 private:
     std::vector<uint64_t> global_;
-    Rings rings_;
+    std::vector<Cell> target_, draft_;
     std::mt19937 rng_;
-    uint64_t clock_ = 0;
+    size_t copied_in_ = 0, copied_out_ = 0;
+    int saves_ = 0;
 
     void fail(const std::string& why) {
         ++errors;
@@ -235,44 +256,18 @@ private:
     }
 
     ResumePlan prepare_retained(const Request& q, const std::function<int(int)>& clamp, Outcome& o) {
-        ResumePlan r = plan_live(q, clamp, o.matched);
-        if (p.c) {
-            int k = choose_parked(q.prompt, r.cached, parked, s.window, s.cap, p.min_gain, clamp);
-            const int stays = k >= 0 ? shared_prefix(cached_prompt, parked[static_cast<size_t>(k)].ids) : r.cached;
-            if (o.held - stays >= p.min_loss) o.parked_out = park(k, o);
-            if (k >= 0) {
-                unpark(k, o);
-                r = plan_live(q, clamp, o.matched);
-                o.parked_in = true;
-            }
+        const auto before = keeper.checkpoints;
+        const KvPrepared r = keeper.prepare(*this, q.prompt, true, p.bug_clamp_after ? std::function<int(int)>{} : clamp);
+        if (p.bug_no_trim) keeper.checkpoints = before;
+        o.matched = r.matched;
+        o.parked_out = r.parked > 0;
+        o.parked_in = r.fetched > 0;
+        ResumePlan plan = r.plan;
+        if (p.bug_clamp_after && clamp && plan.cached > 0) {
+            plan.cached = clamp(plan.cached);
+            draft_kv_oldest = draft_kv_valid_from = std::min<int64_t>(draft_kv_oldest, plan.cached);
         }
-        if (r.source >= 0) {
-            const auto rings = std::static_pointer_cast<Rings>(checkpoints[static_cast<size_t>(r.source)].rings);
-            rings_.target = rings->target;
-            if (!rings->draft.empty()) rings_.draft = rings->draft;
-            o.copied_in += bytes_of(*rings);
-        }
-        if (!p.bug_no_trim) trim_checkpoints(checkpoints, r.cached > 0 ? o.matched : 0, s.window, s.cap);
-        draft_kv_oldest = draft_kv_valid_from = r.cached > 0 ? r.draft_floor : 0;
-        return r;
-    }
-
-    ResumePlan plan_live(const Request& q, const std::function<int(int)>& clamp, int& matched) {
-        matched = kv_corrupted ? 0 : std::min(shared_prefix(cached_prompt, q.prompt), static_cast<int>(q.prompt.size()) - 1);
-        SwaRing ring{s.window, s.cap, target_swa_oldest};
-        std::vector<KvCheckpoint> list = checkpoints;
-        const int64_t off = p.bug_slack ? 1 : 0;
-        ring.oldest -= off;
-        for (auto& c : list) c.target_oldest -= off;
-        ResumePlan r = plan_resume(matched, ring, std::max(draft_kv_oldest, draft_kv_valid_from), list,
-                                   p.bug_clamp_after ? std::function<int(int)>{} : clamp);
-        if (r.cached > 0) r.target_oldest += off;
-        if (p.bug_clamp_after && clamp && r.cached > 0) {
-            r.cached = clamp(r.cached);
-            r.draft_floor = std::min<int64_t>(r.draft_floor, r.cached);
-        }
-        if (p.bug_floor) r.draft_floor = std::max<int64_t>(0, r.draft_floor - 1);
-        return r;
+        return plan;
     }
 
     // The highest position from which every needed row is somewhere, found by looking at the rows themselves.  A copy counts
@@ -292,12 +287,12 @@ private:
             }
         };
         if (!kv_corrupted) {
-            look(cached_prompt, rings_.target, INT32_MAX);
-            for (const auto& c : checkpoints) look(cached_prompt, std::static_pointer_cast<Rings>(c.rings)->target, c.pos);
+            look(cached_prompt, target_, INT32_MAX);
+            for (const auto& c : keeper.checkpoints) look(cached_prompt, std::static_pointer_cast<Copy>(c.rings)->target, c.pos);
         }
-        for (const auto& e : parked) {
-            look(e.ids, std::static_pointer_cast<Rows>(e.rows)->rings.target, INT32_MAX);
-            for (const auto& c : e.checkpoints) look(e.ids, std::static_pointer_cast<Rings>(c.rings)->target, c.pos);
+        for (const auto& e : keeper.parked) {
+            look(e.ids, std::static_pointer_cast<Copy>(e.rows)->target, INT32_MAX);
+            for (const auto& c : e.checkpoints) look(e.ids, std::static_pointer_cast<Copy>(c.rings)->target, c.pos);
         }
         return best;
     }
@@ -320,16 +315,16 @@ private:
         for (int i = 0; i < w; ++i) {
             const uint64_t v = i < good ? h[static_cast<size_t>(pos + i)] : kJunk;
             global_[static_cast<size_t>(pos + i)] = v;
-            rings_.target[static_cast<size_t>((pos + i) % s.cap)] = {pos + i, v};
+            target_[static_cast<size_t>((pos + i) % s.cap)] = {pos + i, v};
         }
-        target_swa_oldest = std::max<int64_t>(target_swa_oldest, static_cast<int64_t>(pos) + w - s.cap);
-        check_ring(rings_.target, s.cap, std::max(0, pos + 1 - s.window), pos + good, h, "target");
+        target_swa_oldest = std::max<int64_t>(target_swa_oldest, static_cast<int64_t>(pos) + w - s.cap - (p.bug_slack ? 1 : 0));
+        check_ring(target_, s.cap, std::max(0, pos + 1 - s.window), pos + good, h, "target");
     }
 
     void draft_write(int pos, int w, const std::vector<uint64_t>* h) {
         for (int i = 0; i < w; ++i)
-            rings_.draft[static_cast<size_t>((pos + i) % s.dcap)] = {pos + i, h ? (*h)[static_cast<size_t>(pos + i)] : kJunk};
-        draft_kv_oldest = std::max<int64_t>(draft_kv_oldest, static_cast<int64_t>(pos) + w - s.dcap);
+            draft_[static_cast<size_t>((pos + i) % s.dcap)] = {pos + i, h ? (*h)[static_cast<size_t>(pos + i)] : kJunk};
+        draft_kv_oldest = std::max<int64_t>(draft_kv_oldest, static_cast<int64_t>(pos) + w - s.dcap - (p.bug_floor ? 1 : 0));
     }
 
     // One draft: block rows are written at pos, then the window that ends at pos + block is read, from the floor on.
@@ -338,98 +333,17 @@ private:
         const int64_t from = std::max<int64_t>(0, static_cast<int64_t>(pos) + s.block - s.dwindow);
         const int64_t floor = p.a ? std::max(draft_kv_oldest, draft_kv_valid_from) : 0;
         if (missing) *missing = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(pos, floor) - from));
-        check_ring(rings_.draft, s.dcap, std::max(from, floor), pos, h, "drafter");
-    }
-
-    // ---- copies
-    size_t bytes_of(const Rings& r) const { return s.target_ring_bytes + (r.draft.empty() ? 0 : s.draft_ring_bytes); }
-    size_t bytes_of(const std::vector<int32_t>& ids) const {
-        return s.target_ring_bytes + (s.dflash ? s.draft_ring_bytes : 0) + ids.size() * s.global_row_bytes;
-    }
-
-    void take_checkpoint(int pos, CheckpointKind kind, bool with_draft, Outcome& o) {
-        while (!checkpoints.empty() && checkpoints.back().pos >= pos) {     // the same place again: the new copy replaces it
-            kind = std::max(kind, checkpoints.back().kind);
-            checkpoints.pop_back();
-        }
-        auto rings = std::make_shared<Rings>();
-        rings->target = rings_.target;
-        if (with_draft && s.dflash) rings->draft = rings_.draft;
-        KvCheckpoint c;
-        c.pos = pos;
-        c.target_oldest = target_swa_oldest;
-        c.draft_floor = rings->draft.empty() ? pos : std::max(draft_kv_oldest, draft_kv_valid_from);
-        c.kind = kind;
-        c.rings = rings;
-        o.copied_out += bytes_of(*rings);
-        checkpoints.push_back(std::move(c));
-        while (static_cast<int>(checkpoints.size()) > p.max_checkpoints) {
-            const int d = checkpoint_to_drop(checkpoints, p.keep_recent, p.keep_turns);
-            if (d < 0) break;
-            checkpoints.erase(checkpoints.begin() + d);
-        }
-    }
-
-    bool park(int& keep, Outcome& o) {
-        if (kv_corrupted || cached_prompt.empty()) return false;
-        ParkedConversation c;
-        c.ids = cached_prompt;
-        c.target_oldest = target_swa_oldest;
-        c.draft_floor = std::max(draft_kv_oldest, draft_kv_valid_from);
-        c.last_use = ++clock_;
-        for (const auto& k : checkpoints)
-            if (k.kind != CheckpointKind::Spaced || p.verify_best) c.checkpoints.push_back(k);
-        c.bytes = bytes_of(c.ids);
-        for (const auto& k : c.checkpoints) c.bytes += bytes_of(*std::static_pointer_cast<Rings>(k.rings));
-        for (int i = static_cast<int>(parked.size()) - 1; i >= 0; --i) {    // an older state of the same conversation adds nothing
-            const auto& e = parked[static_cast<size_t>(i)];
-            if (i != keep && !p.verify_best && shared_prefix(e.ids, c.ids) == static_cast<int>(e.ids.size())) drop_parked(i, keep);
-        }
-        bool fits = false;
-        std::vector<int> out = parked_to_evict(parked, c.bytes, p.park_budget, keep, fits);
-        if (!fits) return false;
-        std::sort(out.rbegin(), out.rend());
-        for (int i : out) drop_parked(i, keep);
-        auto rows = std::make_shared<Rows>();
-        rows->global.assign(global_.begin(), global_.begin() + static_cast<std::ptrdiff_t>(c.ids.size()));
-        rows->rings = rings_;
-        c.rows = rows;
-        o.copied_out += bytes_of(c.ids);
-        parked.push_back(std::move(c));
-        return true;
-    }
-    void drop_parked(int i, int& keep) {
-        parked.erase(parked.begin() + i);
-        if (keep > i) --keep;
-    }
-    void unpark(int k, Outcome& o) {
-        const ParkedConversation c = parked[static_cast<size_t>(k)];
-        const auto rows = std::static_pointer_cast<Rows>(c.rows);
-        std::copy(rows->global.begin(), rows->global.end(), global_.begin());
-        rings_ = rows->rings;
-        cached_prompt = c.ids;
-        checkpoints = c.checkpoints;
-        kv_valid_end = static_cast<int>(c.ids.size());
-        kv_corrupted = false;
-        target_swa_oldest = c.target_oldest;
-        draft_kv_oldest = draft_kv_valid_from = c.draft_floor;
-        o.copied_in += bytes_of(c.ids);
-        parked.erase(parked.begin() + k);
+        check_ring(draft_, s.dcap, std::max(from, floor), pos, h, "drafter");
     }
 
     Outcome finish(Outcome o) {
-        o.checkpoints = static_cast<int>(checkpoints.size());
-        o.parked = static_cast<int>(parked.size());
-        std::set<const void*> seen;
-        auto add = [&](const std::vector<KvCheckpoint>& list) {
-            for (const auto& c : list)
-                if (seen.insert(c.rings.get()).second) o.ram += bytes_of(*std::static_pointer_cast<Rings>(c.rings));
-        };
-        add(checkpoints);
-        for (const auto& c : parked) {
-            add(c.checkpoints);
-            o.ram += bytes_of(c.ids);
-        }
+        keeper.end_prompt();
+        o.checkpoints = static_cast<int>(keeper.checkpoints.size());
+        o.parked = static_cast<int>(keeper.parked.size());
+        o.ram = keeper.bytes();
+        o.copied_in = std::exchange(copied_in_, 0);
+        o.copied_out = std::exchange(copied_out_, 0);
+        if (o.ram > keeper.budget) fail("the copies take " + std::to_string(o.ram) + " bytes, more than the budget");
         return o;
     }
 };

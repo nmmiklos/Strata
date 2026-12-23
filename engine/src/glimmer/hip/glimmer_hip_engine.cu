@@ -23,6 +23,7 @@
 #include "../glimmer_cpu_selector.hpp"
 #include "../glimmer_engine.hpp"
 #include "../glimmer_host_pool.hpp"
+#include "../glimmer_kv_keep.hpp"
 #include "../glimmer_kv_pool.hpp"
 #include "../glimmer_planner.hpp"
 #include "../glimmer_protocol.hpp"
@@ -872,8 +873,7 @@ struct GlimmerEngine::Impl {
     };
 
     void invalidate_cache() {
-        checkpoints.clear();
-        kv_tracked_len = 0;
+        kv_keeper.forget_live();
         cached_prompt.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
@@ -889,36 +889,19 @@ struct GlimmerEngine::Impl {
         draft_kv_oldest = draft_kv_valid_from = draft_floor_after_rewind(kept, draft_kv_oldest, draft_kv_valid_from);
     }
 
-    // ---- Conversations in host RAM (one GPU, solo requests) ----
-    // The global layers keep every row, but the window layers and the drafter only keep the last few thousand, and a new conversation overwrites all of
-    // them. Two kinds of copies avoid reading a long prompt again:
-    //   checkpoints  the rings of the live conversation at places a prompt comes back to: the end of the last prompts and the start of user turns
-    //   parked       all rows of a conversation that another one displaced, e.g. a title request or a sub-agent
-    // glimmer_protocol.hpp decides which rows may be read again; glimmer_kv_sim_tests runs the same steps on random conversations and checks every row.
-    static constexpr int kKvCheckpoints = 4, kKvKeepRecent = 2, kKvKeepTurns = 1;
-    static constexpr int kKvMinLoss = 1024;           // park only if this many tokens would have to be read again ...
-    static constexpr int kKvMinGain = 256;            // ... and copy back only if it saves this many
-    static constexpr size_t kKvHostFree = 4ull << 30; // host RAM that has to stay available
-    size_t kv_host_budget = 2048ull << 20;            // for all copies together; 0 = off
-    std::vector<KvCheckpoint> checkpoints;            // of the live conversation, ascending positions
-    std::vector<ParkedConversation> parked;
-    std::vector<CheckpointMark> kv_marks;             // of the prompt that is being read
-    int kv_tracked_len = 0;                           // its length; 0: rows come from calls with an explicit position, their tokens are unknown
-    int kv_last_prompt = 0;                           // length of the last prompt; what follows it in the caches is a reply
-    uint64_t kv_clock = 0;
+    // ---- KV copies in host RAM (glimmer_kv_keep.hpp): one GPU, solo requests ----
+    static constexpr size_t kKvHostFree = 4ull << 30;  // host RAM that has to stay available
+    KvKeeper kv_keeper;
 
-    struct KvBytes {                                  // rows [0, rows) of the caches
+    struct KvBytes {                                   // rows [0, rows) of the caches
         int64_t rows = 0;
-        bool global = false, draft = false;           // the target's rings are always included
-        size_t bytes = 0;
+        bool global = false, draft = false;            // the target's rings are always included
         std::unique_ptr<uint8_t[]> data;
     };
 
-    bool use_kv_host() const noexcept {
-        return keep_kv && kv_host_budget > 0 && model.num_gpus == 1 && parallel_slots <= 1 && !paged_batch_active;
+    bool use_kv_keeper() const noexcept {
+        return keep_kv && kv_keeper.budget > 0 && model.num_gpus == 1 && parallel_slots <= 1 && !paged_batch_active;
     }
-
-    static const KvBytes& kv_bytes(const std::shared_ptr<void>& p) { return *static_cast<const KvBytes*>(p.get()); }
 
     // fn(device pointer, bytes) for every buffer that holds some of the rows [0, rows), always in the same order.
     template <typename Fn>
@@ -952,14 +935,14 @@ struct GlimmerEngine::Impl {
     }
 
     // nullptr: not enough host RAM. A missing copy only costs time later.
-    std::shared_ptr<KvBytes> save_kv(int64_t rows, bool global, bool draft) {
+    std::shared_ptr<void> save_kv(int64_t rows, bool global, bool draft) {
+        const size_t need = kv_range_bytes(rows, global, draft);
+        if (probe_host_ram_budget().usable_budget_bytes < need + kKvHostFree) return nullptr;
         auto h = std::make_shared<KvBytes>();
         h->rows = rows;
         h->global = global;
         h->draft = draft;
-        h->bytes = kv_range_bytes(rows, global, draft);
-        if (probe_host_ram_budget().usable_budget_bytes < h->bytes + kKvHostFree) return nullptr;
-        h->data.reset(new (std::nothrow) uint8_t[h->bytes]);
+        h->data.reset(new (std::nothrow) uint8_t[need]);
         if (!h->data) return nullptr;
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
@@ -971,7 +954,8 @@ struct GlimmerEngine::Impl {
         return h;
     }
 
-    void load_kv(const KvBytes& h) {
+    void load_kv(const void* copy) {
+        const KvBytes& h = *static_cast<const KvBytes*>(copy);
         ensure_kv_mapped(static_cast<int>(h.rows));
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
@@ -982,142 +966,22 @@ struct GlimmerEngine::Impl {
         });
     }
 
-    // Host RAM of all copies. Conversations with a common start share checkpoints.
-    size_t kv_host_bytes() const {
-        std::vector<const void*> seen;
-        size_t n = 0;
-        auto add = [&](const std::shared_ptr<void>& p) {
-            if (std::find(seen.begin(), seen.end(), p.get()) != seen.end()) return;
-            seen.push_back(p.get());
-            n += kv_bytes(p).bytes;
-        };
-        for (const auto& c : checkpoints) add(c.rings);
-        for (const auto& e : parked) {
-            add(e.rows);
-            for (const auto& c : e.checkpoints) add(c.rings);
-        }
-        return n;
-    }
-
-    void take_checkpoint(int pos, CheckpointKind kind, bool with_draft) {
-        while (!checkpoints.empty() && checkpoints.back().pos >= pos) {  // the same place again: the new copy replaces it
-            kind = std::max(kind, checkpoints.back().kind);
-            checkpoints.pop_back();
-        }
-        with_draft = with_draft && model.df_cfg.enabled;
-        const size_t need = kv_range_bytes(pos, false, with_draft);
-        while (!parked.empty() && kv_host_bytes() + need > kv_host_budget) {
-            parked.erase(std::min_element(parked.begin(), parked.end(), [](const auto& a, const auto& b) { return a.last_use < b.last_use; }));
-        }
-        if (kv_host_bytes() + need > kv_host_budget) return;
-        auto rings = save_kv(pos, false, with_draft);
-        if (!rings) return;
-        KvCheckpoint c;
-        c.pos = pos;
-        c.target_oldest = target_swa_oldest;
-        c.draft_floor = with_draft ? std::max(draft_kv_oldest, draft_kv_valid_from) : pos;
-        c.kind = kind;
-        c.rings = std::move(rings);
-        checkpoints.push_back(std::move(c));
-        while (static_cast<int>(checkpoints.size()) > kKvCheckpoints) {
-            const int d = checkpoint_to_drop(checkpoints, kKvKeepRecent, kKvKeepTurns);
-            if (d < 0) break;
-            checkpoints.erase(checkpoints.begin() + d);
-        }
-    }
-
-    // Rows [begin, end) of the tracked prompt are in all caches.
-    void prompt_rows_done(int begin, int end) {
-        if (kv_tracked_len <= 0 || target_swa_ring_cap <= 0) return;
-        CheckpointKind kind{};
-        if (want_checkpoint(begin, end, kv_tracked_len, 0, 0, kv_marks, kind, target_swa_ring_cap - target_sw_win)) {
-            take_checkpoint(end, kind, end >= kv_tracked_len);
-        }
-    }
-
-    // Copies the live conversation to host RAM. `keep` is the parked one that is about to be fetched, or -1.
-    void park_live(int& keep) {
-        if (kv_corrupted || cached_prompt.empty()) return;
-        const double t0 = now_sec();
-        auto drop = [&](int i) {
-            parked.erase(parked.begin() + i);
-            if (keep > i) --keep;
-        };
-        ParkedConversation c;
-        c.ids = cached_prompt;
-        c.target_oldest = target_swa_oldest;
-        c.draft_floor = std::max(draft_kv_oldest, draft_kv_valid_from);
-        c.checkpoints = checkpoints;
-        c.last_use = ++kv_clock;
-        const int rows = static_cast<int>(c.ids.size());
-        c.bytes = kv_range_bytes(rows, true, true);
-        for (const auto& k : c.checkpoints) c.bytes += kv_bytes(k.rings).bytes;
-        for (int i = static_cast<int>(parked.size()) - 1; i >= 0; --i) {  // an older state of the same conversation adds (almost) nothing
-            const auto& ids = parked[static_cast<size_t>(i)].ids;
-            if (i != keep && shared_prefix(ids, c.ids) + kKvMinLoss > static_cast<int>(ids.size())) drop(i);
-        }
-        bool fits = false;
-        std::vector<int> out = parked_to_evict(parked, c.bytes, kv_host_budget, keep, fits);
-        if (!fits) return;
-        std::sort(out.rbegin(), out.rend());
-        for (int i : out) drop(i);
-        c.rows = save_kv(rows, true, true);
-        if (!c.rows) return;
-        parked.push_back(std::move(c));
-        std::fprintf(stderr, "[glimmer] kv: parked %d tokens in %.0f ms, %zu parked, %.0f MiB of host RAM\n", rows,
-                     (now_sec() - t0) * 1000.0, parked.size(), static_cast<double>(kv_host_bytes()) / 1048576.0);
-    }
-
-    void fetch_parked(int k) {
-        const double t0 = now_sec();
-        ParkedConversation c = std::move(parked[static_cast<size_t>(k)]);
-        parked.erase(parked.begin() + k);
-        load_kv(kv_bytes(c.rows));
-        cached_prompt = std::move(c.ids);
-        checkpoints = std::move(c.checkpoints);
-        kv_valid_end = static_cast<int>(cached_prompt.size());
-        kv_corrupted = false;
-        target_swa_oldest = c.target_oldest;
-        draft_kv_oldest = draft_kv_valid_from = c.draft_floor;
-        std::fprintf(stderr, "[glimmer] kv: fetched %d tokens in %.0f ms\n", kv_valid_end, (now_sec() - t0) * 1000.0);
-    }
-
-    // match_prefix_ids() with the copies in host RAM. Everything that can refuse the request has to come before this call, because the live conversation is
-    // cut back to the returned length.
+    // match_prefix_ids() with the copies. Everything that can refuse the request has to come before this call, because the live conversation is cut back
+    // to the returned length.
     int prepare_prefix(const std::vector<int32_t>& ids, bool reuse, const std::function<int(int)>& clamp_fn) {
-        const int n = static_cast<int>(ids.size());
-        int matched = 0;
-        auto plan_live = [&] {
-            matched = (kv_corrupted || !reuse) ? 0 : std::min(shared_prefix(cached_prompt, ids), n - 1);
-            return plan_resume(matched, {target_sw_win, target_swa_ring_cap, target_swa_oldest},
-                               std::max(draft_kv_oldest, draft_kv_valid_from), checkpoints, clamp_fn, kKvMinGain);
-        };
-        ResumePlan plan = plan_live();
+        const double t0 = now_sec();
         CacheInvalidateGuard guard(this);  // a copy that fails half way must not leave a mixture behind
-        const int held = kv_corrupted ? 0 : static_cast<int>(cached_prompt.size());
-        int k = reuse ? choose_parked(ids, plan.cached, parked, target_sw_win, target_swa_ring_cap, kKvMinGain, clamp_fn) : -1;
-        const int stays = k >= 0 ? shared_prefix(cached_prompt, parked[static_cast<size_t>(k)].ids) : plan.cached;
-        if (worth_parking(held, kv_last_prompt, stays, kKvMinLoss)) park_live(k);
-        if (k >= 0) {
-            fetch_parked(k);
-            plan = plan_live();
-        }
-        if (plan.source >= 0) {
-            load_kv(kv_bytes(checkpoints[static_cast<size_t>(plan.source)].rings));
-            std::fprintf(stderr, "[glimmer] kv: went back to a copy of the rings at %lld, %d tokens kept\n",
-                         static_cast<long long>(checkpoints[static_cast<size_t>(plan.source)].pos), plan.cached);
-        }
-        const bool any = plan.cached > 0;
-        trim_checkpoints(checkpoints, any ? matched : 0, target_sw_win, target_swa_ring_cap);
-        target_swa_oldest = any ? plan.target_oldest : 0;
-        draft_kv_oldest = draft_kv_valid_from = any ? plan.draft_floor : 0;
-        cached_prompt.resize(static_cast<size_t>(plan.cached));
-        kv_valid_end = plan.cached;
-        kv_tracked_len = kv_last_prompt = n;
-        // A copy of an older user turn would be dropped again before the end of the prompt.
-        kv_marks = checkpoint_marks(ids, kGlimmerStartId, kGlimmerUserId, model.cfg.eot_id, kKvCheckpoints - 2);
+        const KvPrepared r = kv_keeper.prepare(*this, ids, reuse, clamp_fn);
         guard.disarm();
-        return plan.cached;
+        if (r.parked > 0 || r.fetched > 0 || r.copy >= 0) {
+            std::string what;
+            if (r.parked > 0) what += " parked " + std::to_string(r.parked) + " tokens,";
+            if (r.fetched > 0) what += " fetched " + std::to_string(r.fetched) + " tokens,";
+            if (r.copy >= 0) what += " rings from the copy at " + std::to_string(r.copy) + ",";
+            std::fprintf(stderr, "[glimmer] kv:%s %d of %zu tokens kept, %.0f ms; %zu parked, %.0f MiB of host RAM\n", what.c_str(), r.plan.cached,
+                         ids.size(), (now_sec() - t0) * 1000.0, kv_keeper.parked.size(), static_cast<double>(kv_keeper.bytes()) / 1048576.0);
+        }
+        return r.plan.cached;
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -1316,8 +1180,9 @@ struct GlimmerEngine::Impl {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
         }
         // Host RAM for parked conversations and ring copies: --kv-host-mib, GLIMMER_KV_HOST_MIB overrides it.
-        if (opts.kv_host_mib >= 0) kv_host_budget = static_cast<size_t>(opts.kv_host_mib) << 20;
-        if (const char* e = std::getenv("GLIMMER_KV_HOST_MIB"); e && *e) kv_host_budget = static_cast<size_t>(std::max(0, std::atoi(e))) << 20;
+        if (opts.kv_host_mib >= 0) kv_keeper.budget = static_cast<size_t>(opts.kv_host_mib) << 20;
+        if (const char* e = std::getenv("GLIMMER_KV_HOST_MIB"); e && *e) kv_keeper.budget = static_cast<size_t>(std::max(0, std::atoi(e))) << 20;
+        kv_keeper.end_id = model.cfg.eot_id;
         if (const char* e = std::getenv("GLIMMER_DRAFT_TEMP"); e && *e) draft_temp_factor = std::clamp(static_cast<float>(std::atof(e)), 0.0f, 4.0f);
         if (const char* e = std::getenv("GLIMMER_DECODE_ATTN"); e && *e) {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
@@ -4971,7 +4836,7 @@ void GlimmerEngine::invalidate_cache() {
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                                        const std::function<int(int)>& clamp_fn) const {
-    if (impl_->use_kv_host()) return impl_->prepare_prefix(expanded_ids, reuse_prefix, clamp_fn);
+    if (impl_->use_kv_keeper()) return impl_->prepare_prefix(expanded_ids, reuse_prefix, clamp_fn);
     return match_prefix_ids(
         impl_->cached_prompt, expanded_ids,
         !impl_->kv_corrupted && !impl_->paged_batch_active && reuse_prefix, clamp_fn,
@@ -5068,7 +4933,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
-    if (impl_->kv_tracked_len == 0) impl_->checkpoints.clear();
+    if (!impl_->kv_keeper.tracking()) impl_->kv_keeper.forget_live();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -5086,7 +4951,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         if (impl_->model.df_cfg.enabled) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
         }
-        impl_->prompt_rows_done(pos0 + off, pos0 + off + chunk);
+        impl_->kv_keeper.rows_done(*impl_, pos0 + off, pos0 + off + chunk);
 #ifdef _WIN32
         {
             const int td = impl_->model.num_gpus - 1;
@@ -5136,7 +5001,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
-    if (impl_->kv_tracked_len == 0) impl_->checkpoints.clear();
+    if (!impl_->kv_keeper.tracking()) impl_->kv_keeper.forget_live();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -5156,7 +5021,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         if (impl_->model.df_cfg.enabled) {
             impl_->ingest_draft_taps(chunk, pos0 + off);
         }
-        impl_->prompt_rows_done(pos0 + off, pos0 + off + chunk);
+        impl_->kv_keeper.rows_done(*impl_, pos0 + off, pos0 + off + chunk);
 #ifdef _WIN32
         {
             const int td = impl_->model.num_gpus - 1;
@@ -5372,13 +5237,10 @@ std::vector<int32_t> GlimmerEngine::generate(
         !impl_->paged_batch_active &&
         static_cast<int>(cache_prefix_override->size()) == pos0_override + n_prompt;
     struct TrackedPrompt {  // prepare_prefix() began it, the end of the request ends it
-        Impl* impl;
-        ~TrackedPrompt() { impl->kv_tracked_len = 0; }
-    } tracked_prompt{impl_.get()};
-    if (pos0_override >= 0 && !keep_override_cache) {
-        impl_->checkpoints.clear();
-        impl_->kv_tracked_len = 0;
-    }
+        KvKeeper& keeper;
+        ~TrackedPrompt() { keeper.end_prompt(); }
+    } tracked_prompt{impl_->kv_keeper};
+    if (pos0_override >= 0 && !keep_override_cache) impl_->kv_keeper.forget_live();
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -5442,7 +5304,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_taps_s += (tp2 - tp1);
         last_chunk_pos = pos;
         pos += chunk;
-        if (!is_last) impl_->prompt_rows_done(last_chunk_pos, pos);
+        if (!is_last) impl_->kv_keeper.rows_done(*impl_, last_chunk_pos, pos);
 #ifdef _WIN32
         if (!is_last || on_prefill) {
             const int td = impl_->model.num_gpus - 1;
@@ -5559,7 +5421,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         inv_guard.disarm();
         return generated;
     }
-    impl_->prompt_rows_done(last_chunk_pos, pos);  // the client has its first token, so this copy does not delay it
+    impl_->kv_keeper.rows_done(*impl_, last_chunk_pos, pos);  // the client has its first token, so this copy does not delay it
 
     const double t_dec_start = now_sec();
     if (impl_->prof_ops && impl_->model.num_gpus == 1) {

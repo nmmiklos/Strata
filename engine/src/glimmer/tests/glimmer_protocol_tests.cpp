@@ -3,6 +3,7 @@
 // Covers all 15 prefix-reuse, invalidation, SWA, DFlash-2, cancellation, and longevity cases
 // with zero GPU requirement.
 
+#include "../glimmer_kv_keep.hpp"
 #include "../glimmer_protocol.hpp"
 
 #include <algorithm>
@@ -843,11 +844,11 @@ static void test_kv_retention() {
         const SwaRing live{win, cap, 10800 + 1025 - cap};              // serves 10,800 and later
         ResumePlan r = plan_resume(10850, live, 0, {}, clamp);
         CHECK_EQ(r.cached, 0, "case19 the clamped position is no longer in the live ring");
-        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::Spaced, false), checkpoint(10240, CheckpointKind::Spaced, false)}, clamp);
+        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::PromptEnd, false), checkpoint(10240, CheckpointKind::PromptEnd, false)}, clamp);
         CHECK_EQ(r.source, 1, "case19 a copy made inside the image");
         CHECK_EQ(r.cached, first, "case19 serves the image's first row");
         CHECK_EQ(r.draft_floor, first, "case19 the floor follows the clamp");
-        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::Spaced, false)}, clamp);
+        r = plan_resume(10850, live, 0, {checkpoint(9216, CheckpointKind::PromptEnd, false)}, clamp);
         CHECK_EQ(r.cached, 9216, "case19 a copy before the image is used as it is");
         std::printf("[PASS] Case 19: multimodal clamp before the ring check\n");
     }
@@ -871,6 +872,11 @@ static void test_kv_retention() {
         trim_checkpoints(cps, 4999, win, cap);
         CHECK_EQ(cps.size(), size_t(1), "case20 two copies of one place become one");
         CHECK_EQ(cps[0].target_oldest, 5000 - 3072, "case20 the one that reaches further back stays");
+        cps = {checkpoint(5000, CheckpointKind::PromptEnd, false), checkpoint(5001, CheckpointKind::Head, false)};
+        trim_checkpoints(cps, 4999, win, cap);
+        CHECK_EQ(cps.size(), size_t(1), "case20 one is left");
+        CHECK_EQ(cps[0].draft_floor, 4999, "case20 a copy without drafter rows has none after the cut either");
+        CHECK_TRUE(cps[0].kind == CheckpointKind::Head, "case20 and it is kept like the more valuable of the two");
         std::printf("[PASS] Case 20: copies follow the token list\n");
     }
 
@@ -895,15 +901,14 @@ static void test_kv_retention() {
 
         CheckpointKind k{};
         const std::vector<CheckpointMark> m = {{8475, CheckpointKind::Head}, {60703, CheckpointKind::UserTurn}};
-        CHECK_TRUE(!want_checkpoint(0, 1024, 77226, 0, 8192, m, k), "case21 an ordinary chunk");
-        CHECK_TRUE(want_checkpoint(7168, 8192, 77226, 0, 8192, m, k) && k == CheckpointKind::Spaced, "case21 spacing");
-        CHECK_TRUE(want_checkpoint(8192, 9216, 77226, 8192, 8192, m, k) && k == CheckpointKind::Head, "case21 the chunk with the head's end");
-        CHECK_TRUE(want_checkpoint(60416, 61440, 77226, 57344, 8192, m, k) && k == CheckpointKind::UserTurn, "case21 the chunk with a user turn");
-        CHECK_TRUE(want_checkpoint(76800, 77226, 77226, 73728, 8192, m, k) && k == CheckpointKind::PromptEnd, "case21 the last chunk");
-        CHECK_TRUE(want_checkpoint(60416, 60720, 60720, 57344, 8192, m, k) && k == CheckpointKind::UserTurn, "case21 a user turn in the last chunk");
-        CHECK_TRUE(!want_checkpoint(60416, 61440, 61727, 57344, 0, m, k, 1024), "case21 the copy at the end of the prompt serves this user turn");
-        CHECK_TRUE(want_checkpoint(61440, 61727, 61727, 57344, 0, m, k, 1024) && k == CheckpointKind::UserTurn, "case21 and is kept as one");
-        CHECK_TRUE(want_checkpoint(60416, 61440, 61728, 57344, 0, m, k, 1024) && k == CheckpointKind::UserTurn, "case21 one token further away it needs its own");
+        CHECK_TRUE(!want_checkpoint(0, 1024, 77226, 0, m, k), "case21 an ordinary chunk");
+        CHECK_TRUE(want_checkpoint(8192, 9216, 77226, 0, m, k) && k == CheckpointKind::Head, "case21 the chunk with the head's end");
+        CHECK_TRUE(want_checkpoint(60416, 61440, 77226, 0, m, k) && k == CheckpointKind::UserTurn, "case21 the chunk with a user turn");
+        CHECK_TRUE(want_checkpoint(76800, 77226, 77226, 0, m, k) && k == CheckpointKind::PromptEnd, "case21 the last chunk");
+        CHECK_TRUE(want_checkpoint(60416, 60720, 60720, 0, m, k) && k == CheckpointKind::UserTurn, "case21 a user turn in the last chunk");
+        CHECK_TRUE(!want_checkpoint(60416, 61440, 61727, 1024, m, k), "case21 the copy at the end of the prompt serves this user turn");
+        CHECK_TRUE(want_checkpoint(61440, 61727, 61727, 1024, m, k) && k == CheckpointKind::UserTurn, "case21 and is kept as one");
+        CHECK_TRUE(want_checkpoint(60416, 61440, 61728, 1024, m, k) && k == CheckpointKind::UserTurn, "case21 one token further away it needs its own");
 
         std::vector<KvCheckpoint> cps = {checkpoint(8503, CheckpointKind::Head), checkpoint(22000), checkpoint(22700), checkpoint(60716, CheckpointKind::UserTurn),
                                          checkpoint(60900), checkpoint(77226), checkpoint(77900)};
@@ -916,6 +921,11 @@ static void test_kv_retention() {
         CHECK_EQ(checkpoint_to_drop(cps, 2, 1), -1, "case21 only protected ones left");
         CHECK_EQ(checkpoint_to_drop(cps, 2, 0), 1, "case21 unless user turns are not protected");
         CHECK_EQ(checkpoint_to_drop({}, 2, 1), -1, "case21 empty list");
+        cps = {checkpoint(48000), checkpoint(77000, CheckpointKind::UserTurn), checkpoint(77581, CheckpointKind::UserTurn),
+               checkpoint(78162, CheckpointKind::UserTurn), checkpoint(78743, CheckpointKind::UserTurn)};
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), 0, "case21 an older user turn outlives the copy with the larger gap");
+        cps.erase(cps.begin());
+        CHECK_EQ(checkpoint_to_drop(cps, 2, 1), 1, "case21 among user turns the smallest gap goes first");
         std::printf("[PASS] Case 21: placing and dropping copies\n");
     }
 
@@ -964,7 +974,7 @@ static void test_split_keys_fit() {
     CHECK_TRUE(!split_keys_fit(0, 512, 0) && !split_keys_fit(513, 512, 0) && !split_keys_fit(17, 16, 0), "case23 widths outside the limit");
     CHECK_TRUE(split_keys_fit(1, 512, 3072) && split_keys_fit(1, 512, 16), "case23 rings that hold a block of 16 keys");
     // cap 4, one query at position 15: keys 0..15 would wrap three times, the kernel subtracts the capacity once
-    CHECK_TRUE(!split_keys_fit(1, 512, 4) && !split_keys_fit(3, 512, 15), "case23 rings that do not");
+    for (int cap = 1; cap < 16; ++cap) CHECK_TRUE(!split_keys_fit(1, 512, cap) && !split_keys_fit(3, 512, cap), "case23 rings that do not");
     std::printf("[PASS] Case 23: which passes may split their keys\n");
 }
 
