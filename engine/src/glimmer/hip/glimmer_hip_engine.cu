@@ -440,7 +440,7 @@ struct DeviceWorkspace {
     int32_t* df_ids = nullptr;  // [16]
     int32_t* df_accept = nullptr; // [16]
     int32_t* df_anchor = nullptr; // [1]
-    int* df_d_kv_len = nullptr; // [1]
+    int* df_d_kv_len = nullptr; // [2]: end of the drafter's rows, first row it may read
 
     // Solo KV caches per layer on this device (when !paged_batch_active)
     std::vector<__half*> cache_k;
@@ -707,6 +707,9 @@ struct GlimmerEngine::Impl {
                                        std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
     const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
                                    std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
+    // GLIMMER_KEEP_KV=0: a short drafter ring or a cancelled prefill drops the whole cache, as before.
+    const bool keep_kv = (std::getenv("GLIMMER_KEEP_KV") == nullptr ||
+                          std::atoi(std::getenv("GLIMMER_KEEP_KV")) != 0);
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
         return enable_sm61_dp4a && ((w.sm_major == 6 && w.sm_minor >= 1) || w.sm_major >= 7);
     }
@@ -867,6 +870,13 @@ struct GlimmerEngine::Impl {
         draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
+    }
+
+    // Tokens [0, kept) stay cached.  The drafter must not read rows below the new floor.  Missing rows only cost
+    // accepted drafts: the target checks every drafted token.
+    void rewind_draft(int kept) {
+        if (!keep_kv) return;
+        draft_kv_oldest = draft_kv_valid_from = draft_floor_after_rewind(kept, draft_kv_oldest, draft_kv_valid_from);
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -1566,7 +1576,7 @@ struct GlimmerEngine::Impl {
                 w.df_ids   = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_anchor = w.alloc<int32_t>(1);
-                w.df_d_kv_len = w.alloc<int>(1);
+                w.df_d_kv_len = w.alloc<int>(2);
                 w.df_cache_k.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 w.df_cache_v.resize(static_cast<size_t>(dc.n_layers), nullptr);
                 for (int l = 0; l < dc.n_layers; ++l) {
@@ -4672,7 +4682,7 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
         !impl_->kv_corrupted && !impl_->paged_batch_active && reuse_prefix, clamp_fn,
         impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
         impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
-        impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+        impl_->draft_kv_oldest, impl_->draft_kv_valid_from, impl_->keep_kv);
 }
 
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
@@ -4769,6 +4779,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
+    } else {
+        impl_->rewind_draft(pos0);
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -4833,6 +4845,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
+    } else {
+        impl_->rewind_draft(pos0);
     }
     impl_->ensure_kv_mapped(pos0 + T);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
@@ -5040,7 +5054,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             impl_->kv_corrupted, impl_->kv_valid_end,
             impl_->target_sw_win, impl_->active_target_swa_ring_cap(), impl_->target_swa_oldest,
             impl_->model.df_cfg.enabled, impl_->draft_sw_win, impl_->model.df_cfg.block_size,
-            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true)) {
+            impl_->draft_kv_oldest, impl_->draft_kv_valid_from, true, impl_->keep_kv)) {
         throw std::runtime_error(ce);
     }
     if (impl_->paged_batch_active && impl_->batch_active_count_impl() > 0) {
@@ -5077,6 +5091,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool prof = impl_->prof_rounds;
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
+    impl_->rewind_draft(pos);
     const int tap_start_pos = (use_dflash && impl_->draft_sw_win > 0)
         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
         : 0;
@@ -5084,6 +5099,14 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool prof_pp_ops = impl_->prof_ops && impl_->prof_pp_t > 0 && impl_->model.num_gpus == 1;
     if (prof_pp_ops) impl_->start_op_stats(impl_->prof_pp_t);
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
+    // The client hung up between two chunks: tokens [0, pos) are complete, the next request may go on from there.
+    auto keep_finished_chunks = [&]() {
+        if (!impl_->keep_kv || pos0_override >= 0 || impl_->paged_batch_active) return;
+        impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + pos);
+        impl_->kv_valid_end = pos;
+        impl_->kv_corrupted = false;
+        inv_guard.disarm();
+    };
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
         const int chunk = std::min(chunk_cap, n_prompt - off);
         const bool is_last = (off + chunk == n_prompt);
@@ -5122,6 +5145,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (on_prefill) {
                 const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                    keep_finished_chunks();
                     stats.pp_s = now_sec() - t_setup_done;
                     stats.wall_s = now_sec() - t_start;
                     return {};
@@ -5139,6 +5163,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
+                keep_finished_chunks();
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
                 return {};
@@ -5151,6 +5176,12 @@ std::vector<int32_t> GlimmerEngine::generate(
         if (impl_->prof_op_passes > 0) impl_->print_op_stats("[PROF_OPS_PP]", impl_->prof_op_passes);
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+    if (use_dflash) {
+        auto& dw = impl_->ws[impl_->model.draft_device];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(impl_->model.draft_device));
+        const int64_t first_row = impl_->keep_kv ? std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from) : 0;
+        kernels::k_set_int<<<1, 1, 0, dw.stream>>>(dw.df_d_kv_len + 1, static_cast<int>(first_row));
+    }
 
     std::vector<int32_t> pen_hist;
     if (pen_on) {

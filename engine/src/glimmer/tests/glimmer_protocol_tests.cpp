@@ -720,12 +720,53 @@ static void test_matrix_15_cases() {
     }
 }
 
+// A rewind that only the drafter's ring cannot serve.  Numbers are the 9070 XT build's: window 2048, chunk 1024, ring 3072;
+// drafter window 2048, block 16, ring 2080.
+static void test_short_draft_ring() {
+    const int win = 2048, cap = 3072;
+    // Case 16: missing drafter rows do not refuse a reuse (opt-in), the target's own limit stays
+    {
+        // a background summary: the main loop held 78,041 tokens, the summary shares 77,225 of them and ends at 77,792
+        const auto held = make_tokens(78041);
+        auto next = std::vector<int32_t>(held.begin(), held.begin() + 77225);
+        const auto question = make_tokens(567, 60000);
+        next.insert(next.end(), question.begin(), question.end());
+        const int64_t swa_oldest = 78041 + 15 - cap, draft_oldest = 78041 + 16 - 2080;
+        auto match = [&](const std::vector<int32_t>& ids, bool dflash, bool partial) {
+            return match_prefix_ids(held, ids, true, nullptr, win, cap, swa_oldest, dflash, 2048, 16, draft_oldest, 0, partial);
+        };
+        CHECK_EQ(match(next, true, false), 0, "case16 default: a short drafter ring refuses the reuse");
+        CHECK_EQ(match(next, true, true), 77225, "case16 opt-in: the target's cache is kept");
+        CHECK_EQ(match(next, false, false), 77225, "case16 without a drafter the flag changes nothing");
+        CHECK_EQ(match(next, false, true), 77225, "case16 without a drafter the flag changes nothing");
+        auto far = std::vector<int32_t>(held.begin(), held.begin() + 77000);
+        far.push_back(60000);
+        CHECK_EQ(match(far, true, true), 0, "case16 the target's ring still refuses a rewind of 1,041 tokens");
+        CHECK_TRUE(validate_explicit_continuation(77225, 77792, false, 78041, win, cap, swa_oldest, true, 2048, 16,
+                                                  draft_oldest, 0, true) != nullptr, "case16 explicit pos0, default");
+        CHECK_TRUE(validate_explicit_continuation(77225, 77792, false, 78041, win, cap, swa_oldest, true, 2048, 16,
+                                                  draft_oldest, 0, true, true) == nullptr, "case16 explicit pos0, opt-in");
+        CHECK_TRUE(validate_explicit_continuation(77000, 77001, false, 78041, win, cap, swa_oldest, true, 2048, 16,
+                                                  draft_oldest, 0, true, true) != nullptr, "case16 explicit pos0 below the target's ring");
+        CHECK_TRUE(validate_explicit_continuation(77225, 77792, true, 78041, win, cap, swa_oldest, true, 2048, 16,
+                                                  draft_oldest, 0, true, true) != nullptr, "case16 explicit pos0 on an invalidated cache");
+        // the drafter then reads from the first row that is still the prompt's, never from beyond the kept part
+        CHECK_EQ(draft_floor_after_rewind(77225, draft_oldest, 0), draft_oldest, "case16 floor = oldest live row");
+        CHECK_EQ(draft_floor_after_rewind(77225, draft_oldest, 76500), 76500, "case16 floor = first row with taps");
+        CHECK_EQ(draft_floor_after_rewind(500, draft_oldest, 0), 500, "case16 floor never above the kept part");
+        CHECK_EQ(draft_floor_after_rewind(0, draft_oldest, 0), 0, "case16 cold start");
+        CHECK_EQ(draft_floor_after_rewind(500, 0, 0), 0, "case16 nothing lost");
+        std::printf("[PASS] Case 16: short drafter ring keeps the target's cache\n");
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_ids_and_helpers();
         test_matrix_15_cases();
+        test_short_draft_ring();
         std::printf("[glimmer_protocol_tests] ALL 15+ MULTIMODAL PREFIX CACHE TESTS PASSED\n");
         return 0;
     } catch (const std::exception& e) {

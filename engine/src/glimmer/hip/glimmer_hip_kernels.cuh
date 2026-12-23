@@ -1661,7 +1661,7 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     constexpr float kLn2   = 0.6931471805599453094f;
     const int sp_stride = (split_stride > 0) ? split_stride : num_splits;
     const float scale2 = scale * kLog2e;
-    const int end_p = *d_kv_len;
+    const int end_p = d_kv_len[0];
     const int kvh   = blockIdx.x;
     const int row0  = blockIdx.y * kRowTile;
     const int sp    = blockIdx.z;
@@ -1675,7 +1675,8 @@ __global__ void __launch_bounds__(256) k_gqa4_attention_fp16_split_s1(
     const bool row_ok = (row < T);
     const int kv_mask = sw_pow2_mask(kv_cap);
 
-    const int p0 = (sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0;
+    // Rows below d_kv_len[1] were overwritten or belong to another branch (see draft_floor_after_rewind).
+    const int p0 = max((sw_win > 0 && end_p > sw_win) ? (end_p - sw_win) : 0, d_kv_len[1]);
     const int n_pos = max(0, end_p - p0);
     const int chunk_sz = (n_pos + num_splits - 1) / num_splits;
     const int sp_start = sp * chunk_sz;

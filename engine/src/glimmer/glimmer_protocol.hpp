@@ -220,17 +220,20 @@ inline int clamp_multimodal_prefix_reuse(const MultimodalPlan& plan, int matched
 }
 
 // Validate a candidate reused prefix length against the live target SWA ring and DFlash-2 KV ring.
+// draft_may_be_partial: missing drafter rows do not refuse the reuse.  They only cost accepted drafts, because the
+// target checks every drafted token; the backend must then keep the drafter off rows below draft_floor_after_rewind().
 inline int validate_prefix_reuse(int cached, int total_prompt_tokens,
                                  int target_sw_win, int target_swa_ring_cap, int64_t target_swa_oldest,
                                  bool use_dflash, int draft_sw_win, int draft_block_size,
-                                 int64_t draft_kv_oldest, int64_t draft_kv_valid_from) {
+                                 int64_t draft_kv_oldest, int64_t draft_kv_valid_from,
+                                 bool draft_may_be_partial = false) {
     if (cached <= 0) return 0;
     if (target_swa_ring_cap > 0 && target_swa_oldest > 0) {
         const int64_t earliest_target = std::max<int64_t>(
             0, static_cast<int64_t>(cached) + 1 - target_sw_win);
         if (earliest_target < target_swa_oldest) return 0;
     }
-    if (use_dflash) {
+    if (use_dflash && !draft_may_be_partial) {
         const int64_t earliest_df = (draft_sw_win > 0)
             ? std::max<int64_t>(
                   0, static_cast<int64_t>(total_prompt_tokens) + draft_block_size - draft_sw_win)
@@ -248,7 +251,8 @@ inline int match_prefix_ids(const std::vector<int32_t>& cached_prompt,
                             const std::function<int(int)>& clamp_fn,
                             int target_sw_win, int target_swa_ring_cap, int64_t target_swa_oldest,
                             bool use_dflash, int draft_sw_win, int draft_block_size,
-                            int64_t draft_kv_oldest, int64_t draft_kv_valid_from) {
+                            int64_t draft_kv_oldest, int64_t draft_kv_valid_from,
+                            bool draft_may_be_partial = false) {
     const int n_prompt = static_cast<int>(expanded_ids.size());
     if (!can_reuse || cached_prompt.empty() || n_prompt <= 1) return 0;
     int cached = 0;
@@ -262,7 +266,7 @@ inline int match_prefix_ids(const std::vector<int32_t>& cached_prompt,
         cached, n_prompt,
         target_sw_win, target_swa_ring_cap, target_swa_oldest,
         use_dflash, draft_sw_win, draft_block_size,
-        draft_kv_oldest, draft_kv_valid_from);
+        draft_kv_oldest, draft_kv_valid_from, draft_may_be_partial);
 }
 
 // Validate explicit pos0 > 0 continuation against KV corruption, initialized extent, target SWA ring,
@@ -273,7 +277,7 @@ inline const char* validate_explicit_continuation(
     int target_sw_win, int target_swa_ring_cap, int64_t target_swa_oldest,
     bool use_dflash, int draft_sw_win, int draft_block_size,
     int64_t draft_kv_oldest, int64_t draft_kv_valid_from,
-    bool check_draft_floor) {
+    bool check_draft_floor, bool draft_may_be_partial = false) {
     if (pos0 <= 0) return nullptr;
     if (kv_corrupted) {
         return "KV cache invalidated by previous cancellation; start from pos0=0";
@@ -287,7 +291,7 @@ inline const char* validate_explicit_continuation(
             return "Explicit pos0 needs SWA keys older than the live ring";
         }
     }
-    if (check_draft_floor && use_dflash) {
+    if (check_draft_floor && use_dflash && !draft_may_be_partial) {
         const int64_t earliest_df = (draft_sw_win > 0)
             ? std::max<int64_t>(0, total_end_pos + draft_block_size - draft_sw_win)
             : 0;
@@ -297,6 +301,12 @@ inline const char* validate_explicit_continuation(
         }
     }
     return nullptr;
+}
+
+// First drafter row that belongs to the prompt once `cached` tokens are kept.  Rows from `cached` on are written again,
+// so the gap ends there at the latest.  Assign the result to both draft_kv_oldest and draft_kv_valid_from.
+inline int64_t draft_floor_after_rewind(int cached, int64_t draft_kv_oldest, int64_t draft_kv_valid_from) {
+    return std::max<int64_t>(0, std::min<int64_t>(cached, std::max(draft_kv_oldest, draft_kv_valid_from)));
 }
 
 } // namespace strata::glimmer
