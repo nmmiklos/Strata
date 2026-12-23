@@ -356,7 +356,7 @@ enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
 struct DeviceWorkspace {
-    static constexpr size_t kTileDeqPanelBytes = 16ull * 1024ull * 1024ull; // baseline 16 MiB x 2 = 32 MiB
+    static constexpr size_t kTileDeqPanelBytes = 16ull * 1024ull * 1024ull; // the smallest pool holds two of them: 32 MiB
     static constexpr size_t kLtWsBytes = 8ull * 1024ull * 1024ull;
     static constexpr int kMaxKvSplits = 64;
 
@@ -372,7 +372,7 @@ struct DeviceWorkspace {
     CudaEventGuard ev_tok_h2d;
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
 
-    // Dynamic tile dequantization pool (32 MiB double-buffered)
+    // Dynamic tile dequantization pool (32 MiB baseline), split into one or two panels
     uint8_t* tile_deq_buf = nullptr;
     size_t tile_deq_pool_bytes = 2ull * kTileDeqPanelBytes;
     size_t tile_deq_panel_bytes = kTileDeqPanelBytes;
@@ -1411,7 +1411,7 @@ struct GlimmerEngine::Impl {
             h_stage_res.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
         }
 
-        // 9. Allocate per-device workspaces, 32 MiB double-buffered tile unpack pool, and KV caches.
+        // 9. Allocate per-device workspaces, 32 MiB tile unpack pool, and KV caches.
         const int tail_dev = model.num_gpus - 1;
         const int solo_logit_cap = (plan.usable_vram_bytes[tail_dev] >= 10ull * kGiB) ? kMaxSoloVerify : kMaxDraft;
         max_logit_rows = std::max(solo_logit_cap, paged_batch_active ? batch_bucket(parallel_slots) : 0);
@@ -1443,7 +1443,12 @@ struct GlimmerEngine::Impl {
             w.tile_deq_pool_bytes = std::max<size_t>(
                 hip_default_tile_pool,
                 static_cast<size_t>(plan.tile_deq_pool_bytes));
+            // The unpack and the GEMM of a tile run in order on one stream, so two panels never overlap. Where a 32 MiB tile stays in the Infinity
+            // Cache, use the smallest pool as one panel: half the dispatches, and half the serial sweeps over K, which dominate short passes.
             w.tile_deq_panel_bytes = w.tile_deq_pool_bytes / 2u;
+            if (hip_compat::gcn_has_large_infinity_cache(prop.gcnArchName)) {
+                w.tile_deq_panel_bytes = std::max(w.tile_deq_panel_bytes, std::min(w.tile_deq_pool_bytes, 2u * DeviceWorkspace::kTileDeqPanelBytes));
+            }
             w.tile_deq_buf = w.alloc<uint8_t>(w.tile_deq_pool_bytes);
             w.d_amax_u32   = w.alloc<uint32_t>(1);
             w.d_act_scale  = w.alloc<float>(1);
@@ -2187,7 +2192,7 @@ struct GlimmerEngine::Impl {
             return;
         }
 
-        // 4. Prefill T > 16: 32 MiB (2 x 16 MiB) Double-Buffered Tiled Unpack + GEMM!
+        // 4. Prefill: tiled unpack + GEMM, one panel of the unpack pool per tile
         const float nvfp4_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
 
         // 4a. RDNA3 / RDNA3.5 / RDNA4 BF16 Wave32 WMMA tiled prefill (zero rocBLAS!).
@@ -2209,7 +2214,7 @@ struct GlimmerEngine::Impl {
             for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
                 const int tile_n = std::min(max_tile_rows, N - row0);
                 auto* panel = reinterpret_cast<__nv_bfloat16*>(
-                    w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                    w.tile_deq_buf + tile_panel_offset(w, ti));
                 const bool time_unpack = prof_ops_active && ev_op2 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_unpack) cudaEventRecord(ev_op2.get(), w.stream);
                 if (!glimmer_dequant_tile_bf16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
@@ -2248,7 +2253,7 @@ struct GlimmerEngine::Impl {
         for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
-                w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+                w.tile_deq_buf + tile_panel_offset(w, ti));
             if (!glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
             }
@@ -2256,6 +2261,11 @@ struct GlimmerEngine::Impl {
                 throw CudaError("hip_wmma::gemm_f16 tiled prefill failed qtype=" + std::to_string(qt));
             }
         }
+    }
+
+    // Panels of the unpack pool are used in turn (one or two of them, see tile_deq_panel_bytes).
+    static size_t tile_panel_offset(const DeviceWorkspace& w, int tile) {
+        return static_cast<size_t>(tile) % (w.tile_deq_pool_bytes / w.tile_deq_panel_bytes) * w.tile_deq_panel_bytes;
     }
 
     // ---- Shared FFN Layer Helper (Hybrid CPU+GPU Overlap, Fused T=1..3 SwiGLU, TC16, and Prefill) ----

@@ -331,6 +331,12 @@ inline bool gcn_has_wmma(const char* gcn) noexcept {
     return gcn_is_rdna4(gcn) || gcn_is_rdna3(gcn) || gcn_is_rdna35(gcn);
 }
 
+// Infinity Cache of 48 MB or more: Navi 48, 31, 32, 21 and 22. The other chips have 32 MB or less.
+inline bool gcn_has_large_infinity_cache(const char* gcn) noexcept {
+    return gcn_starts_with(gcn, "gfx1201") || gcn_starts_with(gcn, "gfx1100") || gcn_starts_with(gcn, "gfx1101") ||
+           gcn_starts_with(gcn, "gfx1030") || gcn_starts_with(gcn, "gfx1031");
+}
+
 }  // namespace strata::glimmer::hip_compat
 
 #ifndef cudaMemGetInfo
