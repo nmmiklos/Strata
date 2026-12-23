@@ -152,6 +152,10 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(SystemExit):
             sampling_defaults_from_config({"sampling": {"repeat_penalty": -1}})
         self.assertEqual(set(SAMPLING_ALIASES.values()), {"repetition_penalty", "penalty_last_n"})
+        self.assertEqual(sampling_defaults_from_config({"sampling": {"seed": -1}}), {"seed": -1})   # a fresh seed per request
+        for bad in (0, -2, 1.5, True, "-1"):
+            with self.subTest(seed=bad), self.assertRaises(SystemExit):
+                sampling_defaults_from_config({"sampling": {"seed": bad}})
         code, out = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
                                                        "max_tokens": 8, "repeat_penalty": 1.1, "repeat_last_n": 64})
         self.assertEqual(code, 200, out)

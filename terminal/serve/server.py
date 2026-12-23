@@ -1669,6 +1669,8 @@ class StrataEngine:
                 keys += f" min_p={float(mp)!r}"
             keys += StrataEngine._penalty_keys(sampling)
             seed = sampling.get("seed")
+            if isinstance(seed, int) and seed == -1:    # standard convention: -1 asks for a fresh seed (without one the engine uses 42 for every request)
+                seed = time.time_ns() & 0x7fffffffffffffff or 1
             if isinstance(seed, int) and seed > 0:
                 keys += f" seed={seed}"
             for p in sampling.get("strata_hy4_images") or []:

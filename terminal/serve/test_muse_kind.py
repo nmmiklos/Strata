@@ -199,6 +199,21 @@ class ServeParityTest(unittest.TestCase):
         self.assertIn("penalty_present=1.2", keys)
         self.assertIn("penalty_last_n=64", keys)
 
+    def test_muse_seed_minus_one_is_a_fresh_seed(self):
+        """docs/DETAILS.md: `seed: -1` draws a fresh seed for the request; no seed or 0 keeps the engine's own default."""
+        from serve import server
+
+        def seeds(**sampling):
+            keys = server.StrataEngine.sampling_keys({"temperature": 1.0, **sampling}, muse=True)
+            return [int(k[5:]) for k in keys.split() if k.startswith("seed=")]
+        a, b = seeds(seed=-1), seeds(seed=-1)
+        self.assertEqual((len(a), len(b)), (1, 1))
+        self.assertTrue(0 < a[0] < 2**63 and 0 < b[0] < 2**63, (a, b))
+        self.assertNotEqual(a, b)
+        self.assertEqual(seeds(seed=7), [7])
+        for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
+            self.assertEqual(seeds(**keep), [], keep)
+
     def test_executable_only_muse_config_sets_arch_and_avoids_qwen_defaults(self):
         from serve import server
         from serve.server_parts import http_api

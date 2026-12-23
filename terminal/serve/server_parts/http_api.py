@@ -592,8 +592,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
             out[key] = int(value)
         elif key == "seed":
-            if not number or value != int(value) or value <= 0:
-                raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer")
+            if not number or value != int(value) or (value <= 0 and value != -1):
+                raise SystemExit(f"[strata] config sampling.seed={value!r}: expected a positive integer, or -1 for a fresh seed per request")
             out[key] = int(value)
         elif key == "strata_tune":           # a saved tuning's per-request settings (strata_control/presets.py)
             if not isinstance(value, dict):
