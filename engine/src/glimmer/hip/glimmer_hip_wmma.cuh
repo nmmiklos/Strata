@@ -34,6 +34,19 @@ namespace strata::glimmer::hip_wmma {
 
 namespace detail {
 
+// A kernel in CU mode keeps each group on one compute unit, where group memory moves twice as many bytes per cycle; the default (WGP mode) spreads a group
+// over two. The results are the same. It pays off for kernels that wait for group memory and have many groups per compute unit: groups are also handed out
+// per compute unit then, so a few of them fill the card less evenly. The launches choose by what was faster when measured on RDNA4. In CU mode (*_cu and
+// k_hip_wmma_q8_0): int8 products of more than 16 columns, except NVFP4 (type 40), and Q8_0 and Q2_0 at any width; dense products with many blocks.
+// -DGLIMMER_CU_MODE= builds without it.
+#ifndef GLIMMER_CU_MODE
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define GLIMMER_CU_MODE __attribute__((target("cumode")))
+#else
+#define GLIMMER_CU_MODE
+#endif
+#endif
+
 namespace iq = ::strata::nemochonk::iq;
 using i32x8_t = int __attribute__((ext_vector_type(8)));
 using f32x8_t = float __attribute__((ext_vector_type(8)));
@@ -1169,7 +1182,7 @@ __device__ __forceinline__ void eval_sb256_lds(
 }
 
 template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
-__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
+__device__ __forceinline__ void wmma_q256(
     const uint8_t* __restrict__ weights,
     const Q81Block* __restrict__ xq,
     float* __restrict__ y,
@@ -1310,12 +1323,24 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(
 #endif
 }
 
+template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
+__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+                                                               float* __restrict__ y, int K, int N, int T, int t_base, int n_splits) {
+    wmma_q256<QT, NT, NWAVES, SPLIT_K, FusedSiLUMul>(weights, xq, y, K, N, T, t_base, n_splits);
+}
+
+template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
+GLIMMER_CU_MODE __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q256_cu(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+                                                                                  float* __restrict__ y, int K, int N, int T, int t_base, int n_splits) {
+    wmma_q256<QT, NT, NWAVES, SPLIT_K, FusedSiLUMul>(weights, xq, y, K, N, T, t_base, n_splits);
+}
+
 // ============================================================================
 // 2. Zero-Bank-Conflict Zero-Barrier Wave32 INT8 WMMA for Q8_0 (8), NVFP4 (40), Q2_0 (42)
 // ============================================================================
 
 template <int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
-__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
+GLIMMER_CU_MODE __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
     const uint8_t* __restrict__ weights,
     const Q81Block* __restrict__ xq,
     float* __restrict__ y,
@@ -1468,7 +1493,7 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q8_0(
 }
 
 template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
-__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
+__device__ __forceinline__ void wmma_q64(
     const uint8_t* __restrict__ weights,
     const Q81Block* __restrict__ xq,
     float* __restrict__ y,
@@ -1662,6 +1687,18 @@ __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(
 #endif
 }
 
+template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
+__global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+                                                              float* __restrict__ y, int K, int N, int T, int t_base, int n_splits) {
+    wmma_q64<QT, NT, NWAVES, SPLIT_K, FusedSiLUMul>(weights, xq, y, K, N, T, t_base, n_splits);
+}
+
+template <int QT, int NT, int NWAVES, bool SPLIT_K, bool FusedSiLUMul>
+GLIMMER_CU_MODE __global__ void __launch_bounds__(NWAVES * 32) k_hip_wmma_q64_cu(const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq,
+                                                                                 float* __restrict__ y, int K, int N, int T, int t_base, int n_splits) {
+    wmma_q64<QT, NT, NWAVES, SPLIT_K, FusedSiLUMul>(weights, xq, y, K, N, T, t_base, n_splits);
+}
+
 __global__ void __launch_bounds__(256) k_hip_splitk_reduce(
     const float* __restrict__ partials, float* __restrict__ out,
     int total_elems, int n_splits) {
@@ -1831,7 +1868,7 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64(
 // The same product for K % 64 == 0 (every weight matrix), with the loads of K step n + 1 in flight during the math of step n. The kernel above waits for
 // two round trips per step, first A and then B, and nothing is in flight while it multiplies. Same operands and same order, so the result is the same.
 template <bool IsBF16>
-__global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64_prefetch(
+__device__ __forceinline__ void dense_64x64_prefetch(
     const uint16_t* __restrict__ A,
     const uint16_t* __restrict__ B,
     float* __restrict__ C,
@@ -1933,11 +1970,31 @@ __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64_prefetch(
 #endif
 }
 
+template <bool IsBF16>
+__global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64_prefetch(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B, float* __restrict__ C,
+                                                                       int M, int N, int K, int ldc, float alpha) {
+    dense_64x64_prefetch<IsBF16>(A, B, C, M, N, K, ldc, alpha);
+}
+
+template <bool IsBF16>
+GLIMMER_CU_MODE __global__ void __launch_bounds__(128) k_hip_wmma_dense_64x64_prefetch_cu(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+                                                                                          float* __restrict__ C, int M, int N, int K, int ldc, float alpha) {
+    dense_64x64_prefetch<IsBF16>(A, B, C, M, N, K, ldc, alpha);
+}
+
 inline bool g_gemm_prefetch = true;   // GLIMMER_GEMM_PREFETCH=0 keeps k_hip_wmma_dense_64x64 for every K
 
 // K in whole steps of 64 and byte offsets that fit in 32 bits.
 inline bool dense_prefetch_ok(int M, int N, int K) {
     return g_gemm_prefetch && K >= 64 && (K & 63) == 0 && static_cast<uint64_t>(std::max(M, N)) * static_cast<uint64_t>(K) * 2u <= 0xffffffffull;
+}
+
+// The kernel for a 64x64-block product of M x N. 512 blocks are 8 per compute unit of the largest card.
+template <bool IsBF16>
+inline auto dense_64x64_kernel(int M, int N, int K) {
+    if (!dense_prefetch_ok(M, N, K)) return &k_hip_wmma_dense_64x64<IsBF16>;
+    const bool many = static_cast<int64_t>((M + 63) / 64) * ((N + 63) / 64) >= 512;
+    return many ? &k_hip_wmma_dense_64x64_prefetch_cu<IsBF16> : &k_hip_wmma_dense_64x64_prefetch<IsBF16>;
 }
 
 template <bool IsBF16, int NT>
@@ -2197,7 +2254,7 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
     if constexpr (Quant256Traits<QT>::kAllowNt4) {
         if (T > 32 && T <= 64) {
             const dim3 grid(static_cast<unsigned>((N + 31) / 32));
-            k_hip_wmma_q256<QT, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
+            k_hip_wmma_q256_cu<QT, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, 0, 1);
             return true;
         }
     }
@@ -2216,7 +2273,7 @@ inline bool launch_q256(const uint8_t* W, const Q81Block* X, float* Y,
                 k_hip_wmma_q256<QT, 1, 4, false, FusedSiLUMul><<<grid, 128, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
             } else {
                 const dim3 grid(static_cast<unsigned>((N + 31) / 32));
-                k_hip_wmma_q256<QT, 2, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
+                k_hip_wmma_q256_cu<QT, 2, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(W, X, Y, K, N, T, tb, 1);
             }
         }
         return true;
@@ -2315,7 +2372,7 @@ inline bool dispatch_int8_ex(
             if (n_splits > 1) {
                 const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>(n_splits));
                 if (qtype == 40) detail::k_hip_wmma_q64<40, 1, 4, true, false><<<grid, 128, 0, stream>>>(w, x, splitk_scratch, K, N, T, 0, n_splits);
-                else             detail::k_hip_wmma_q64<42, 1, 4, true, false><<<grid, 128, 0, stream>>>(w, x, splitk_scratch, K, N, T, 0, n_splits);
+                else             detail::k_hip_wmma_q64_cu<42, 1, 4, true, false><<<grid, 128, 0, stream>>>(w, x, splitk_scratch, K, N, T, 0, n_splits);
                 detail::k_hip_splitk_reduce<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
                     splitk_scratch, Y_f32, static_cast<int>(total), n_splits);
                 return hipGetLastError() == hipSuccess;
@@ -2323,7 +2380,7 @@ inline bool dispatch_int8_ex(
             if (T > 32 && T <= 64) {
                 const dim3 grid(static_cast<unsigned>((N + 31) / 32));
                 if (qtype == 40) detail::k_hip_wmma_q64<40, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
-                else             detail::k_hip_wmma_q64<42, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
+                else             detail::k_hip_wmma_q64_cu<42, 4, 2, false, FusedSiLUMul><<<grid, 64, 0, stream>>>(w, x, Y_f32, K, N, T, 0, 1);
                 return hipGetLastError() == hipSuccess;
             }
             for (int tb = 0; tb < T; tb += 32) {
@@ -2332,8 +2389,8 @@ inline bool dispatch_int8_ex(
                     if (cur <= 16) detail::k_hip_wmma_q64<40, 1, 4, false, FusedSiLUMul><<<static_cast<unsigned>((N + 63) / 64), 128, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
                     else           detail::k_hip_wmma_q64<40, 2, 2, false, FusedSiLUMul><<<static_cast<unsigned>((N + 31) / 32), 64, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
                 } else {
-                    if (cur <= 16) detail::k_hip_wmma_q64<42, 1, 4, false, FusedSiLUMul><<<static_cast<unsigned>((N + 63) / 64), 128, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
-                    else           detail::k_hip_wmma_q64<42, 2, 2, false, FusedSiLUMul><<<static_cast<unsigned>((N + 31) / 32), 64, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
+                    if (cur <= 16) detail::k_hip_wmma_q64_cu<42, 1, 4, false, FusedSiLUMul><<<static_cast<unsigned>((N + 63) / 64), 128, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
+                    else           detail::k_hip_wmma_q64_cu<42, 2, 2, false, FusedSiLUMul><<<static_cast<unsigned>((N + 31) / 32), 64, 0, stream>>>(w, x, Y_f32, K, N, T, tb, 1);
                 }
             }
             return hipGetLastError() == hipSuccess;
@@ -2396,7 +2453,7 @@ inline bool gemm_bf16(
             return hipGetLastError() == hipSuccess;
         }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
-        (detail::dense_prefetch_ok(M, N, K) ? detail::k_hip_wmma_dense_64x64_prefetch<true> : detail::k_hip_wmma_dense_64x64<true>)<<<grid, 128, 0, stream>>>(
+        detail::dense_64x64_kernel<true>(M, N, K)<<<grid, 128, 0, stream>>>(
             a16, b16, C, M, N, K, ldc, alpha);
         return hipGetLastError() == hipSuccess;
     }
@@ -2430,7 +2487,7 @@ inline bool gemm_f16(
             return hipGetLastError() == hipSuccess;
         }
         const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + 63) / 64));
-        (detail::dense_prefetch_ok(M, N, K) ? detail::k_hip_wmma_dense_64x64_prefetch<false> : detail::k_hip_wmma_dense_64x64<false>)<<<grid, 128, 0, stream>>>(
+        detail::dense_64x64_kernel<false>(M, N, K)<<<grid, 128, 0, stream>>>(
             a16, b16, C, M, N, K, ldc, alpha);
         return hipGetLastError() == hipSuccess;
     }
