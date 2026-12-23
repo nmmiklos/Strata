@@ -12,6 +12,7 @@
 #include "glimmer_hip_compat.hpp"
 #include "glimmer_hip_decode_attn.cuh"
 #include "glimmer_hip_flash_attn.cuh"
+#include "glimmer_hip_fused.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
 #include "glimmer_hip_split_reduce.cuh"
@@ -1080,6 +1081,7 @@ struct GlimmerEngine::Impl {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
         }
         if (const char* e = std::getenv("GLIMMER_SPLIT_ATTN_ROWS"); e && *e) split_attn_rows = std::clamp(std::atoi(e), 16, 512);
+        if (const char* e = std::getenv("GLIMMER_FUSED_PROJ"); e && *e) hip_fused::g_enabled = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_PREFILL_ATTN"); e && *e) hip_fa::g_prefill_rdna4 = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_KV_REDUCE_WAVE"); e && *e) hip_da::g_reduce_wave = (*e != '0');
@@ -2130,6 +2132,38 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // Two or three matrices with the same input in one launch (RDNA4, T = 4..16). False: nothing was launched, use project().
+    // As with project(..., reuse_q8_1 = w.q8_1_valid): a valid w.q8_1 holds x_f32.
+    bool project_fused(DeviceWorkspace& w, const GpuMatrix& a, float* ya, const GpuMatrix& b, float* yb,
+                       const GpuMatrix* c, float* yc, const float* x_f32, int T) {
+        if (!hip_fused::g_enabled || T < 4 || T > 16 || !w.is_rdna4 || !allow_tc16(w) || (a.n_in & 255) != 0) return false;
+        double bytes = 0.0;
+        for (const GpuMatrix* m : {&a, &b, c}) {
+            if (m == nullptr) continue;
+            if (m->nvfp4_prepacked || m->nvfp4_scale != 1.0f || m->n_in != a.n_in || !hip_fused::supports(m->qtype)) return false;
+            bytes += static_cast<double>(m->bytes);
+        }
+        const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && prof_op_cat >= 0 && prof_op_cat < 8 && T == prof_op_t_filter;
+        if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
+        if (!w.q8_1_valid) {
+            glimmer_quantize_q8_1(x_f32, w.q8_1, a.n_in, T, w.stream);
+            w.q8_1_valid = true;
+            w.x_f16_fmt = ActBufFormat::Invalid;
+        }
+        const hip_fused::Mat mc = c ? hip_fused::Mat{c->d_ptr, yc, c->qtype, c->n_out} : hip_fused::Mat{};
+        if (!hip_fused::launch({a.d_ptr, ya, a.qtype, a.n_out}, {b.d_ptr, yb, b.qtype, b.n_out}, mc, w.q8_1, a.n_in, T, w.stream)) return false;
+        if (time_this) {
+            cudaEventRecord(ev_op1.get(), w.stream);
+            cudaEventSynchronize(ev_op1.get());
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev_op0.get(), ev_op1.get());
+            op_stats[prof_op_cat].ms += ms;
+            op_stats[prof_op_cat].calls += c ? 3 : 2;
+            op_stats[prof_op_cat].bytes += bytes;
+        }
+        return true;
+    }
+
     void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                        int T, bool reuse_q8_1 = false, bool is_batched_decode = false) {
         if (!reuse_q8_1) {
@@ -2391,8 +2425,10 @@ struct GlimmerEngine::Impl {
                                  ((ff_dim & 31) == 0) &&
                                  will_use_q8_1_proj(w, lw.wffn_down, T, is_batched_decode);
         bool reuse_dn = false;
-        project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
-        project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+        if (!project_fused(w, lw.wffn_gate, w.ffn_g, lw.wffn_up, w.ffn_u, nullptr, nullptr, w.x_norm, T)) {
+            project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
+            project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
+        }
         if (can_fuse_dn) {
             kernels::launch_swiglu_quant_q8_1(
                 w.ffn_g, w.ffn_u, reinterpret_cast<kernels::Q81BlockRaw*>(w.q8_1), T * ff_dim, false, w.stream);
@@ -3005,6 +3041,8 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wkv, w.x_norm, w.k, T, true);
                     project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
                 }
+            } else if (kv_stacked && project_fused(w, lw.wq, w.q, lw.wgate, w.attn_gate, &lw.wkv, w.k, w.x_norm, T)) {
+                // Q, K+V and gate in one launch.
             } else if (kv_stacked) {
                 project(w, lw.wq, w.x_norm, w.q, T, reuse_in_q8);
                 project(w, lw.wkv, w.x_norm, w.k, T, true);
@@ -3592,7 +3630,7 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            if (false) {} else {
+            if (!qkv_quant || !project_fused(w, dl.wq, w.q, dl.wk, w.k, &dl.wv, w.v, w.df_prep, M)) {
                 project(w, dl.wq, w.df_prep, w.q, M, qkv_quant);
                 project(w, dl.wk, w.df_prep, w.k, M, true);
                 project(w, dl.wv, w.df_prep, w.v, M, true);
@@ -3650,8 +3688,10 @@ struct GlimmerEngine::Impl {
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
 
-            project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
-            project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+            if (!gu_quant || !project_fused(w, dl.wffn_gate, w.ffn_g, dl.wffn_up, w.ffn_u, nullptr, nullptr, w.df_prep, M)) {
+                project(w, dl.wffn_gate, w.df_prep, w.ffn_g, M, gu_quant);
+                project(w, dl.wffn_up, w.df_prep, w.ffn_u, M, true);
+            }
 
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
                                   !dl.wffn_down.nvfp4_prepacked &&
