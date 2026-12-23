@@ -692,7 +692,8 @@ struct GlimmerEngine::Impl {
     int kv_splits_t1 = 64;
     int kv_splits_t16 = 32;
     bool use_fast_exp2 = false;
-    bool use_wmma_decode_attn = true;  // RDNA4, T = 1..16; GLIMMER_DECODE_ATTN=fp32 keeps the FP32 split-KV kernels
+    bool use_wmma_decode_attn = true;  // RDNA4, T = 1..split_attn_rows; GLIMMER_DECODE_ATTN=fp32 keeps the FP32 split-KV kernels
+    int split_attn_rows = 512;         // widest pass whose keys are split (GLIMMER_SPLIT_ATTN_ROWS; 16 = decode and verify only)
     bool disable_tc16 = false;
     bool use_fp8_prefill = false;
     bool use_nvfp4_prefill = true;
@@ -1078,6 +1079,7 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_DECODE_ATTN"); e && *e) {
             use_wmma_decode_attn = std::strcmp(e, "fp32") != 0;
         }
+        if (const char* e = std::getenv("GLIMMER_SPLIT_ATTN_ROWS"); e && *e) split_attn_rows = std::clamp(std::atoi(e), 16, 512);
         if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_PREFILL_ATTN"); e && *e) hip_fa::g_prefill_rdna4 = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_KV_REDUCE_WAVE"); e && *e) hip_da::g_reduce_wave = (*e != '0');
@@ -2655,17 +2657,9 @@ struct GlimmerEngine::Impl {
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
-        // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, at most 21 KiB LDS).
-        if (T > 16 && gqa16_std && w.has_wmma &&
-            hip_fa::launch_flash_prefill_wmma(
-                static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
-                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
-                sw_win, kv_cap, attn_scale, w.stream, w.is_rdna4)) {
-            return;
-        }
-
-        // 2b. RDNA4 FP16 WMMA Split-KV (decode and verify, T = 1..16).
-        if (do_split && use_wmma_decode_attn && w.is_rdna4 && (lkv == KvMode::Q4_1 || lkv == KvMode::Fp16)) {
+        // 2a. RDNA4 FP16 WMMA Split-KV: decode, verify and follow-ups. The keys are split so that a narrow pass fills the GPU as well.
+        if (use_kv_split && w.kv_part_o != nullptr && gqa16_std && use_wmma_decode_attn && w.is_rdna4 &&
+            T <= split_attn_rows && (lkv == KvMode::Q4_1 || lkv == KvMode::Fp16) && (kv_cap <= 0 || kv_cap >= 16)) {
             const int n_sp = (lkv == KvMode::Q4_1)
                 ? hip_da::launch_gqa_split_wmma<hip_da::FmtQ41>(
                       w.q, reinterpret_cast<const uint8_t*>(w.cache_k8[l]), reinterpret_cast<const uint8_t*>(w.cache_v8[l]),
@@ -2676,6 +2670,15 @@ struct GlimmerEngine::Impl {
                       w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                       sw_win, kv_cap, true, attn_scale, w.stream);
             reduce_splits(w, T, cfg.n_head, cfg.head_dim, n_sp);
+            return;
+        }
+
+        // 2b. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, at most 21 KiB LDS).
+        if (T > 16 && gqa16_std && w.has_wmma &&
+            hip_fa::launch_flash_prefill_wmma(
+                static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out,
+                w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
+                sw_win, kv_cap, attn_scale, w.stream, w.is_rdna4)) {
             return;
         }
 

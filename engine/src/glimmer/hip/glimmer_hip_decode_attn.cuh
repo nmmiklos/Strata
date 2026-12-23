@@ -1,5 +1,5 @@
 #pragma once
-// Split-KV attention, stage 1, for decode and verify (T = 1..16) on RDNA4 with FP16 matrix instructions. GQA 16:1, head_dim 128, wave32,
+// Split-KV attention, stage 1, for decode, verify and short prompts (T = 1..512) on RDNA4 with FP16 matrix instructions. GQA 16:1, head_dim 128, wave32,
 // KV cache in Q4_1 or FP16. Takes the same arguments and writes the same partials (part_o, part_m, part_l) as k_gqa_attention_q4_1_split_s1 and
 // k_gqa_attention_fp16_split_s1, so k_gqa_split_reduce follows either of them.
 //
@@ -8,10 +8,15 @@
 //     needs one cross-lane operation per tile, and its weights are already in the layout that the product with V takes.
 //   - Tiles start at multiples of 16 keys. Causal ends and window starts are masked inside the first and last tile only.
 //   - Weights are FP16, relative to a running maximum with 5 binades of headroom; the FP32 accumulators are rescaled only when a tile exceeds it.
-// Q, K, V and the weights are rounded to FP16 as in the prefill kernel (glimmer_hip_flash_attn.cuh); sums are FP32.
+// Q, K, V and the weights are rounded to FP16 as in the prefill kernel (glimmer_hip_flash_attn.cuh); sums are FP32. What follows from that:
+//   - |Q| * scale * log2(e) has to stay below 65504, the largest FP16 value.
+//   - Weights carry 11 bits, so the error of an output is about 2^-11 of the largest |V| it sums. It is not relative to an output that is small because
+//     its terms cancel.
 //
 //   k_gqa_split_wmma_w1<Fmt>  one wave = one row, no group memory             grid (n_kv, T, splits),            32 threads
 //   k_gqa_split_wmma_wn<Fmt>  8 waves = 8 rows share each dequantised tile    grid (n_kv, ceil(T / 8), splits), 256 threads
+//
+// A ring has to hold at least one tile of 16 keys; the caller checks kv_cap.
 //
 // Matrix layout (RDNA4 ISA guide, 7.12.2): A(M x K): lane l16 = m.  B(K x N): lane l16 = n.  D(M x N): lane l16 = n, element j = m - 8*hi.
 // A and B use the same K permutation, so "slot (hi, j) holds k = 8*hi + j" is valid for every product that is summed over k.
@@ -307,7 +312,7 @@ __global__ void __launch_bounds__(32) k_gqa_split_wmma_w1(
     store_partials(st, hi, ml, part_o, part_m, part_l);
 }
 
-// ---------------------------------------------------------------------------------------------------- T = 2..16, 8 rows share a tile
+// ---------------------------------------------------------------------------------------------------- T = 2..512, 8 rows share a tile
 template <typename Fmt, int kRows = 8>
 __global__ void __launch_bounds__(kRows * 32) k_gqa_split_wmma_wn(
     const float* __restrict__ q,
@@ -398,15 +403,18 @@ __global__ void __launch_bounds__(kRows * 32) k_gqa_split_wmma_wn(
     if (active) store_partials(st, hi, ml, part_o, part_m, part_l);
 }
 
-// Split counts (the reduce step and the partial buffers take at most 64).
-//   global layers:   64 up to T = 8, 32 above it  -> 128 work-groups in every case
-//   windowed layers: about 129 tiles per KV head  -> 32 at T = 1, 16 above it
+// Split counts. The reduce step takes at most 64 splits, the partial buffers hold rows x splits <= 1,024.
+//   global layers:   64 up to T = 8, 32 up to 16, then 16 up to 64 rows and 1,024 / T above
+//   windowed layers: about 129 tiles per KV head -> 32 at T = 1, 16 up to 16, then 256 / T, but at least 2
 __host__ __device__ __forceinline__ int gqa_split_wmma_splits(int T, int sw_win) {
     const bool window = sw_win > 0 && sw_win <= 2048;
-    return window ? (T == 1 ? 32 : 16) : (T <= 8 ? 64 : 32);
+    if (T <= 16) return window ? (T == 1 ? 32 : 16) : (T <= 8 ? 64 : 32);
+    int s = window ? 8 : 16;
+    while (s > 2 && s * T > (window ? 256 : 1024)) s /= 2;
+    return s;
 }
 
-// Stage 1 for the q4_1 / fp16 branches of run_solo_attention (T = 1..16, n_head = 16 * n_kv, head_dim = 128).
+// Stage 1 for the q4_1 / fp16 branches of run_solo_attention (T = 1..512, n_head = 16 * n_kv, head_dim = 128).
 // Returns the number of splits: pass it to launch_gqa_split_reduce as n_gpu_splits and as split_stride.
 template <typename Fmt>
 inline int launch_gqa_split_wmma(
