@@ -1,3 +1,242 @@
+# Strata for RDNA4: Muse-Glimmer 1.5 30B, faster on the RX 9070 XT
+
+This branch is [Strata](https://github.com/Niko1221/Strata) with a faster AMD engine for **Muse-Glimmer 1.5 30B**. From about 4,000 tokens of context on it writes 2 to 5 times as fast, it reads long texts 1.5 to 2 times as fast, and it hardly ever reads a long conversation again when something else comes in between.
+
+It is an independent experiment, not an official Strata release. It was made for and tested on **one PC with a Radeon RX 9070 XT (16 GB)**. Strata's own README follows [at the end](#stratas-own-readme).
+
+At 92,000 tokens of context:
+
+| What you wait for | Before | This branch | Gain |
+|---|--:|--:|--:|
+| First token after a short message (61 new tokens) | 434 ms | 114 ms | 3.8x |
+| First token after a typical tool result (232 new tokens) | 1,098 ms | 311 ms | 3.5x |
+| Writing at temperature 1 | 29 tok/s | 125 tok/s | 4.3x |
+| Reading new text | 637 tok/s | 1,187 tok/s | 1.9x |
+
+"Before" is Strata 0.2.38 with the picture prefix cache of [pull request 11011](https://github.com/Niko1221/Strata/pull/11011), on the same PC with the same settings.
+
+[Results](#results) · [What is different](#what-is-different) · [Build and run](#build-and-run) · [Switches](#switches) · [What it costs](#what-it-costs) · [Tests](#how-it-was-tested) · [Known limits](#known-limits) · [Upstream](#how-it-relates-to-upstream)
+
+## Results
+
+Before → after, medians of 8 runs in two A-B-B-A sequences, with synthetic prompts and the drafter on:
+
+| Context | First token, 61 new tokens, ms | First token, 232 new tokens, ms | Reading, tok/s | Writing at temperature 1, tok/s | One round, ms |
+|--:|--:|--:|--:|--:|--:|
+| 1,024 | 102 → 78 | 764 → 242 | | 82.4 → 131.1 | 48.9 → 34.4 |
+| 4,096 | 121 → 79 | 773 → 245 | | 61.5 → 145.3 | 56.0 → 34.8 |
+| 8,192 | 134 → 80 | 786 → 249 | | 66.4 → 145.9 | 59.2 → 34.9 |
+| 16,384 | 168 → 84 | 828 → 255 | 959 → 1,464 | 56.2 → 133.1 | 66.6 → 35.2 |
+| 32,768 | 223 → 89 | 883 → 267 | 884 → 1,397 | 41.9 → 126.9 | 81.4 → 35.8 |
+| 49,152 | 283 → 95 | 939 → 278 | 794 → 1,325 | 39.2 → 124.0 | 95.5 → 36.3 |
+| 65,536 | 342 → 102 | 1,006 → 290 | 718 → 1,260 | 34.8 → 119.0 | 112.4 → 36.9 |
+| 92,160 | 434 → 114 | 1,098 → 311 | 637 → 1,187 | 28.8 → 124.8 | 134.4 → 37.9 |
+| 114,688 | 520 → 126 | 1,190 → 329 | 566 → 1,112 | 26.6 → 116.0 | 155.1 → 38.7 |
+| 126,000 | 559 → 126 | 1,232 → 338 | 525 → 1,059 | 23.9 → 118.4 | 166.0 → 39.1 |
+
+- **First token** is the wait after a message when the conversation is still in the cache.
+- **One round** is one step of the drafter plus one check by the model. It hardly depends on the context any more.
+- **Writing speed** also depends on how well the text can be guessed. A third sequence with other texts gave 23 → 100 tok/s at 92,160 tokens: other numbers, the same factor.
+- An agent session of 40 steps, from 45,000 to 66,000 tokens, took 95 instead of 262 seconds.
+- Pictures are encoded 5 to 9 times as fast on the CPU. A question about a new 336x336 picture took 5.2 instead of 32.9 seconds until the first token.
+
+### Reading that is no longer done twice
+
+This is saved work, not a faster model, so it is listed on its own. At about 78,000 tokens:
+
+| What comes in between | Before | This branch |
+|---|--:|--:|
+| A title request or a sub-agent, then the next step | about 89 s | about 1 s |
+| The same request again, or a stopped reply | about 89 s | 0.1 s |
+| Two agent sessions in turns | 29 to 90 s per step | about 1 s per step |
+
+The seconds are calculated from replayed agent requests and the measured reading speed. On the card, the step after a title request took 0.49 s with 432 new tokens.
+
+## What is different
+
+| Area | Change | Effect |
+|---|---|---|
+| Server | With one slot, requests run one after the other in order of arrival. Tags in long prompts are found faster. `"seed": -1` gives every request a fresh seed | A second request no longer stops the first one and wipes its cache |
+| Conversations | Copies of the sliding window and of whole conversations in host RAM, at most 2 GiB. When it is full, the copy that saves the least reading goes first | Going back to another conversation takes about 0.1 s plus reading what is new |
+| Reading | Faster prompt kernels: matrix products, attention for short pieces, no waiting between steps | See the table |
+| Writing | A new attention for RDNA4 with FP16 matrix instructions, fused projections, CU mode for some kernels | The time per round is nearly independent of the context |
+| Drafts | The drafter proposes a small tree of continuations instead of one chain, and draws them at random like the model does | About 20 % more tokens per round from the trees. Which words the model prefers does not change |
+| Pictures | A new encoder for AVX-512 and AVX2 | 5 to 9 times as fast |
+
+The code is in `engine/src/glimmer/`: `hip/glimmer_hip_decode_attn.cuh` (attention), `hip/glimmer_hip_fused.cuh` (projections), `glimmer_draft_tree.hpp` (draft trees), `glimmer_kv_keep.hpp` (copies of conversations) and `glimmer_vision_cpu.hpp` (pictures). The order of requests is in `terminal/serve/turn_lock.py`.
+
+## Build and run
+
+You need Linux, a Radeon RX 9070 or 9070 XT with 16 GB, 32 GB of RAM, ROCm with HIP (tested: ROCm 10.2.0, HIP 7.17), CMake, Ninja, a C++20 compiler and Python 3.10 or newer.
+
+**1. Build the engine** (less than a minute):
+
+```bash
+git clone --branch strata-main-rdna https://github.com/nmmiklos/Strata.git
+cd Strata
+cmake -S engine/src/glimmer -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=ON \
+      -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build-hip -j 6
+(cd build-hip && ctest --output-on-failure)          # five tests, no graphics card needed
+```
+
+**2. Get the model.** All three files are in [ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF). If Strata already runs Muse-Glimmer on your PC, you have them.
+
+| File | Size |
+|---|--:|
+| `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf` | 11.76 GiB |
+| `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` (drafter) | 1.53 GiB |
+| `mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (pictures) | 1.91 GiB |
+
+The server also needs the tokenizer as a folder. The engine writes it from the model file:
+
+```bash
+./build-hip/strata-glimmer --export-tokenizer /path/to/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf /path/to/models/tokenizer
+```
+
+**3. Write a run profile**, for example `my-glimmer.json`. These are the tested settings:
+
+```json
+{
+  "exe": "/path/to/Strata/build-hip/strata-glimmer",
+  "args": [
+    "--model", "/path/to/models/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+    "--max-context", "131072",
+    "--parallel", "1",
+    "--kv", "auto",
+    "--draft", "/path/to/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+    "--mmproj", "/path/to/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    "--vision-mode", "cpu"
+  ],
+  "cwd": "/path/to/models",
+  "tokenizer": "/path/to/models/tokenizer",
+  "model_name": "muse-glimmer-1.5-30b",
+  "aliases": ["glimmer"],
+  "arch": "muse-glimmer",
+  "backend": "hip",
+  "family": "glimmer",
+  "log": "/path/to/models/strata-glimmer.log",
+  "lib_dirs": [],
+  "host": "127.0.0.1",
+  "port": 8082,
+  "drafting": "off",
+  "glimmer_draft": "/path/to/models/dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+  "glimmer_mmproj": "/path/to/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+  "glimmer_vision_device": "cpu",
+  "sampling": { "temperature": 1.0, "top_p": 0.95, "top_k": 64, "seed": -1 },
+  "lazy_load": true
+}
+```
+
+- `"drafting": "off"` concerns other models. The drafter of this one is on through `--draft`.
+- `"lazy_load": true` loads the model with the first message, so the server can run all day without taking graphics memory. Write `--max-context` and not `--ctx` then: with `--ctx` the server reports a context of 4,096 until the model is loaded.
+- `"seed": -1` needs the server files of this branch. The original ones do not start with it.
+
+**4. Start the server** from this checkout. The engine alone is not enough, part of the gain is in the server files:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r terminal/requirements.txt
+export STRATA_PYTHON=$PWD/.venv/bin/python
+./terminal/bin/strata serve --profile my-glimmer.json --plan      # checks the profile, starts nothing
+./terminal/bin/strata serve --profile my-glimmer.json
+```
+
+The chat page is at `http://127.0.0.1:8082/`, the OpenAI-compatible API at `http://127.0.0.1:8082/v1`. To give the graphics memory back, for example before a game:
+
+```bash
+curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8082/unload
+```
+
+**As a service**, started at login: save this as `~/.config/systemd/user/strata-glimmer.service`, change the paths, and run `systemctl --user enable --now strata-glimmer`.
+
+```ini
+[Unit]
+Description=Strata, Muse-Glimmer 1.5 30B (RDNA4 branch)
+
+[Service]
+Environment=STRATA_PYTHON=%h/Strata/.venv/bin/python
+ExecStart=%h/Strata/terminal/bin/strata serve --profile %h/Strata/my-glimmer.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target
+```
+
+**Tips for long conversations**
+
+- Let your client send the reasoning back (`reasoning_content`). In OpenCode that is `"compatibility": {"reasoningField": "reasoning_content"}` at the model. Without it fewer conversations fit into the 2 GiB, and an older mistake in the server can cause long reads (see [Known limits](#known-limits)).
+- Keep the model loaded during a session. Unloading forgets all conversations, and reading 77,000 tokens again takes about a minute.
+- Do not change the system text, the tools or the effort level in the middle of a long conversation. Everything after the change is read again.
+
+## Switches
+
+In normal use set none of them. They are environment variables of the engine, except the first one.
+
+| Switch | Effect |
+|---|---|
+| `--kv-host-mib N` in `args`, or `GLIMMER_KV_HOST_MIB=N` | RAM for the copies of conversations, 2048 if not set. `0` turns them off |
+| `GLIMMER_KEEP_KV=0` | Also the old rules for keeping the prompt cache |
+| `GLIMMER_DECODE_ATTN=fp32` | Old attention for replies |
+| `GLIMMER_SPLIT_ATTN_ROWS=16` | Old attention for follow-ups of 17 to 512 tokens |
+| `GLIMMER_FUSED_PROJ=0` | Separate launches for the projections |
+| `GLIMMER_DRAFT_TREE=0` | One chain of 15 guesses instead of a tree |
+| `GLIMMER_DRAFT_TEMP=0` | With the line above: the drafter proposes its most likely token again |
+
+- **The three attention and projection switches together** give the same rounding as before, and turn the trees off too. Reading keeps its whole gain, but writing is then only 1.3 to 1.5 times as fast as before.
+- **The last five together** give the old replies back, token for token.
+
+## What it costs
+
+- **Up to 2 GiB more host RAM** for the copies of conversations. The engine makes no copy when less than 4 GiB would stay free. No additional VRAM.
+- **More power while writing** (about 264 W before, 301 W now), because the card computes instead of waiting. Energy per written token goes down from 8.9 to 2.8 J.
+- **Heat and noise while it reads long texts:** up to 96 °C at the hottest spot of the card in the tests. Its limit is 110 °C.
+- **Replies are worded differently** than with the original engine, because the new kernels round differently and drafts are drawn at random. How good they are is in the next section.
+
+## How it was tested
+
+| Question | Result |
+|---|---|
+| Does anything break? | Server tests: 3,541 passed, 44 skipped, 0 failed. Five engine tests passed. The tests of the cache rules noticed all 96 mistakes planted in them |
+| Does the model ever read wrong rows from its cache? | Every cached row on the card was compared with what was computed for its text: 29.9 million comparisons in 900 requests, 0 wrong. Mistakes planted to test the test: 22 of 22 noticed |
+| Are the old replies still possible? | With the five switches above, 47 of 47 replies are the same token for token, with and without the drafter |
+| Is it as accurate? | Change of the loss on real text: -0.002 ± 0.006 nats per token (18 texts of 16,000 tokens) and -0.001 ± 0.005 (8 texts of 60,000 to 120,000). One stricter limit for the difference between the two engines, set before the test, was missed by a little |
+| Does it write code as well? | 16 small tasks with hidden tests. At temperature 1, three rounds: 44 of 48 solved before, 43 now. At temperature 0: 16 and 14 of 16, which can be chance (p = 0.48) |
+| Does it find facts in long texts? | 260 questions at 14,000 to 113,000 tokens: 243 right with both engines |
+| Does it hold up in daily use? | A short working day with four conversations in turns, 168 messages in 12 minutes: nothing mixed up, no crash. The longest wait was 18 s, without the first message of each conversation |
+
+The main table was measured with commit `37e5b1b`. The commits after it change only the copies in host RAM, not the code for the card.
+
+The work was done with Claude Code. Every group of changes was reviewed and tested by a second model (GPT 6.3 Astra or Claude Fable 5.2), and what they found was fixed.
+
+## Known limits
+
+- **Only one card was tested**, an RX 9070 XT (gfx1201). The new attention is used on gfx1200 and gfx1201 only. Other AMD cards keep the old one. For them the code was compiled, but not run.
+- **Not built or tested:** NVIDIA, Intel, Metal and Windows. The project's own quality test against the full-precision model (Golden-36) was not run either, because its reference data is not public and the model does not fit this PC.
+- **The server files serve all models.** They were tested with stand-in engines, not with a real Qwen engine.
+- **It was tested for hours, not weeks.** The rule for which copy goes first is the newest part. If it ever makes trouble, use `--kv-host-mib 0`.
+- **More conversations in turns than fit into 2 GiB** are read again when they come back, for example five of 78,000 tokens each.
+- **The copies need one slot.** With `--parallel 2` they are off.
+- **A client that hangs up during a picture request** still drops the live conversation from the cache.
+- **Clients that leave out the reasoning** can cause long reads. The server puts missing reasoning back by the text of the answer and the end of the message before it. When both come twice in one conversation, both places get the newest reasoning, and everything after the older place is read again. Upstream's current version does this too.
+
+## How it relates to upstream
+
+- **Base:** upstream shortly after 0.2.38, plus the four commits of [pull request 11011](https://github.com/Niko1221/Strata/pull/11011) (`a274f53`). On top of that are 55 commits up to `e4d1856`, the tested state. Only this README came after it.
+- **Not merged with newer upstream versions.** On 23 December 2026 upstream was 129 commits ahead (`112694e`, after 0.2.40). A trial merge stopped in eight files, and the result would have to be tested again.
+- **Overlap:** upstream has since added its own fix for requests that cut each other off ([pull request 10917](https://github.com/Niko1221/Strata/pull/10917)) and its own faster picture encoder.
+- **Related:** [issue 10996](https://github.com/Niko1221/Strata/issues/10996), the report behind that pull request.
+
+**Measured on:** Radeon RX 9070 XT 16 GB at stock clocks and power limit, Core i7-11700K, 32 GB DDR4, CachyOS (Linux 7.3.8), ROCm 10.2.0, with the settings of the run profile above.
+
+---
+
+# Strata's own README
+
+Everything from here on is upstream's text, unchanged. **Its downloads and installers give you the official Strata, without the changes described above.**
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
