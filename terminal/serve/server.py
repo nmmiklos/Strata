@@ -405,6 +405,7 @@ from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve import lifeline  # noqa: E402
+from serve.turn_lock import TurnLock  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, format_schema, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
@@ -509,6 +510,7 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
 
 
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
+QUEUE_POLL_S = 0.25         # ... and looks this often whether its client left
 
 
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
@@ -5181,7 +5183,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
-        self.fifo = threading.Lock()
+        self.fifo = TurnLock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -5461,13 +5463,14 @@ class Service:
             with self.fifo:
                 yield
             return
+        place = self.fifo.ticket()
         while True:
             if cancel is not None and cancel.is_set():
                 raise QueueCancelled("the client disconnected while waiting for the engine")
             left = deadline - time.monotonic()
             if left <= 0:
                 raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-            if self.fifo.acquire(timeout=min(0.1, left)):
+            if self.fifo.acquire(timeout=min(0.1, left), ticket=place):
                 break
         try:
             if cancel is not None and cancel.is_set():
@@ -6759,7 +6762,8 @@ class Service:
         if cancel is None:
             self.fifo.acquire()
         else:
-            while not self.fifo.acquire(timeout=0.25):
+            place = self.fifo.ticket()
+            while not self.fifo.acquire(timeout=QUEUE_POLL_S, ticket=place):
                 if cancel.is_set():
                     raise ClientGone()
         try:
@@ -7536,14 +7540,15 @@ class Service:
                 # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
                 # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
                 # a client that left while queued gives its place up instead of taking the turn only to cancel there
-                got = False
+                got, place, beat = False, self.fifo.ticket(), time.monotonic() + QUEUE_BEAT_S
                 while not got:
                     if cancel.is_set():
                         raise QueueCancelled("the client disconnected while waiting for the engine")
-                    left = deadline - time.monotonic() if deadline is not None else QUEUE_BEAT_S
+                    now = time.monotonic()
+                    left = deadline - now if deadline is not None else QUEUE_BEAT_S
                     if left <= 0:
                         raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
-                    got = self.fifo.acquire(timeout=min(QUEUE_BEAT_S, left))
+                    got = self.fifo.acquire(timeout=max(0.0, min(QUEUE_POLL_S, left, beat - now)), ticket=place)
                     if got:
                         if cancel.is_set():
                             self.fifo.release()
@@ -7552,8 +7557,9 @@ class Service:
                             self.fifo.release()
                             raise QueueWaitExpired("the inference queue wait deadline expired; retry later")
                         turn.callback(self.fifo.release)
-                    else:
+                    elif time.monotonic() >= beat:
                         yield "ping", None
+                        beat = time.monotonic() + QUEUE_BEAT_S
             with turn:
                 try:
                     with self.status_lock:

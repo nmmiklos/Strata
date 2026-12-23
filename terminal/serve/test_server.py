@@ -27,6 +27,7 @@ from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDi
                           StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
+from serve.turn_lock import TurnLock  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -6225,10 +6226,8 @@ class StatusHandover(unittest.TestCase):
             """A Lock whose release waits (briefly) until the thread it let in has started generating."""
 
             def __init__(self):
-                self.lock, self.armed = threading.Lock(), False
-
-            def acquire(self, blocking=True, timeout=-1):
-                return self.lock.acquire(blocking, timeout)
+                self.lock, self.armed = TurnLock(), False
+                self.acquire, self.ticket = self.lock.acquire, self.lock.ticket
 
             def __enter__(self):
                 self.lock.acquire()
@@ -8169,7 +8168,7 @@ class OpenAIChunksTerminal(unittest.TestCase):
 
     def service(self, engine):
         svc = object.__new__(Service)
-        svc.engine, svc.fifo = engine, threading.Lock()
+        svc.engine, svc.fifo = engine, TurnLock()
         return svc
 
     class Engine:

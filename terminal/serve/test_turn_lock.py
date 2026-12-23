@@ -1,0 +1,111 @@
+"""The engine's single turn goes to the request that has waited longest (serve/turn_lock.py)."""
+import random
+import threading
+import time
+import unittest
+from unittest import mock
+
+from serve.turn_lock import TurnLock
+
+
+class Order(unittest.TestCase):
+    def setUp(self):
+        self.lock, self.served = TurnLock(), []
+        self.lock.acquire()
+
+    def waiter(self, name, **how):
+        n = len(self.lock._line)
+
+        def wait():
+            if self.lock.acquire(**how):
+                self.served.append(name)
+                self.lock.release()
+        t = threading.Thread(target=wait, daemon=True)
+        t.start()
+        end = time.monotonic() + 5
+        while len(self.lock._line) == n and time.monotonic() < end:
+            time.sleep(0.001)
+        return t
+
+    def finish(self, *threads):
+        self.lock.release()
+        for t in threads:
+            t.join(5)
+            self.assertFalse(t.is_alive(), "a waiter never got the turn")
+        self.assertFalse(self.lock.locked())
+
+    def test_the_longest_wait_is_served_first(self):
+        self.finish(*[self.waiter(i) for i in range(20)])
+        self.assertEqual(self.served, list(range(20)))
+
+    def test_a_timeout_does_not_lose_the_place(self):
+        first = self.lock.ticket()
+        self.assertFalse(self.lock.acquire(timeout=0.01, ticket=first))         # (a keep-alive is sent here)
+        later = [self.waiter(i) for i in (2, 3)]
+        self.finish(self.waiter(1, ticket=first), *later)
+        self.assertEqual(self.served, [1, 2, 3])
+
+    def test_a_place_nobody_waits_at_does_not_hold_up_the_others(self):
+        self.lock.ticket()
+        self.finish(self.waiter("later"))
+        self.assertEqual(self.served, ["later"])
+        self.assertTrue(self.lock.acquire(blocking=False))
+
+    def test_like_a_plain_lock(self):
+        self.assertTrue(self.lock.locked())
+        self.assertFalse(self.lock.acquire(blocking=False))
+        self.assertFalse(self.lock.acquire(timeout=0))
+        self.assertFalse(self.lock.acquire(timeout=0.01))
+        self.assertEqual(self.lock._line, [])
+        self.lock.release()
+        with self.lock:
+            self.assertTrue(self.lock.locked())
+        self.assertRaises(RuntimeError, self.lock.release)
+
+    def test_an_interrupted_wait_gives_the_turn_back(self):
+        """Ctrl+C while the main thread waits, before and after the turn was handed to it."""
+        lock = self.lock
+
+        class Interrupted:
+            handed = False
+
+            def acquire(self, timeout=None):
+                if timeout is not None:
+                    if self.handed:
+                        lock.release()
+                    raise KeyboardInterrupt
+
+            def release(self):
+                pass
+        for Interrupted.handed in (False, True):
+            with self.subTest(handed=Interrupted.handed), mock.patch("serve.turn_lock.threading.Lock", Interrupted):
+                self.assertRaises(KeyboardInterrupt, lock.acquire)
+            self.assertEqual((lock._line, lock.locked()), ([], not Interrupted.handed))
+
+    def test_many_threads_with_timeouts(self):
+        """One holder at a time, and no turn is lost when it is handed over just as a wait ends."""
+        self.lock.release()
+        inside, wrong, done = [], [], []
+
+        def work(seed):
+            rnd = random.Random(seed)
+            for _ in range(150):
+                place = self.lock.ticket()
+                while not self.lock.acquire(timeout=rnd.choice((0, 0.00002, 0.0001, 0.001)), ticket=place):
+                    pass
+                inside.append(seed)
+                if len(inside) != 1:
+                    wrong.append(list(inside))
+                inside.pop()
+                self.lock.release()
+            done.append(seed)
+        threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual((sorted(done), wrong, self.lock.locked(), self.lock._line), (list(range(12)), [], False, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -225,6 +225,20 @@ class SingleSlot(unittest.TestCase):
         self.assertEqual((first.text, second.text, third.text), ("a" * 240, "", "c" * 20))
         self.assertEqual([c.split()[0] for c in self.commands()], ["GEN"] * 2)
 
+    def test_waiting_requests_run_in_order_of_arrival_and_a_leaving_one_goes_at_once(self):
+        self.begin("--parallel", "1")
+        with mock.patch.object(server, "QUEUE_BEAT_S", 0.03):                    # several keep-alives per wait: each one used to cost the place in the queue
+            requests = [Request(self.svc, prompt("a", 900), 120).wait_for_text(10)]
+            for i in range(1, 6):
+                requests.append(Request(self.svc, prompt("a", 900 + i), 1))
+                while self.svc.status["queued"] < i:
+                    time.sleep(0.001)
+            requests[3].cancel.set()
+            requests[3].join(5)
+            self.assertTrue(requests[0].is_alive(), "it left only when the turn was free")
+            self.finish(*requests)
+        self.assertEqual([c.split()[1] for c in self.commands()], [f"prompt={n}" for n in (900, 901, 902, 904, 905)])
+
     def test_session_files_are_refused_before_the_engine_sees_them(self):
         """strata-glimmer has no SAVE / RESTORE; its "unknown command" ends the engine."""
         engine = self.begin("--parallel", "1")

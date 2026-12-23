@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from serve.frontend import ChatTemplate
 from serve.server import (ByteTokenizer, LogprobEntries, LPLines, MockEngine, Service, StrataEngine, batch_slots_on,
                           logprob_span, serve, top_logprobs, allowed_ids)
+from serve.turn_lock import TurnLock
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = ChatTemplate(ROOT / "serve" / "chat_template.jinja")
@@ -102,7 +103,8 @@ class HandOver:
     next request is generating before the first one goes on."""
 
     def __init__(self, engine):
-        self.lock, self.engine, self.waited = threading.Lock(), engine, False
+        self.lock, self.engine, self.waited = TurnLock(), engine, False
+        self.ticket = self.lock.ticket
 
     def acquire(self, *a, **k):
         return self.lock.acquire(*a, **k)
