@@ -1205,7 +1205,12 @@ class StrataEngine:
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
-        if asked and self.batch != asked:
+        # Muse Glimmer reports batch_slots=1 for `--parallel 1`, which every default install passes.  One slot never runs two requests at once, and its
+        # BGEN drops the prompt cache, reads from token 0 and does not draft: a second request made the running one read its whole prompt again.  One slot
+        # is a serial engine: requests take turns in Service's FIFO (GEN keeps the cache and the drafts), as with an engine that reports no slots.
+        if self.muse_engine and self.batch == 1:
+            self.batch = 0
+        if asked and (self.batch or 1) != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
         _bg = args[args.index("--batch-groups") + 1] if "--batch-groups" in args else "default"
@@ -2464,6 +2469,10 @@ class StrataEngine:
 
     def _shorter_waiting(self, plen: int) -> bool:
         """Give way to a prompt at most half as long that can use a slot (#656, #9741)."""
+        if getattr(self, "muse_engine", False):
+            # strata-glimmer has no BYIELD: the line stays in front of a STOP sent after it (the engine looks for STOP at the front only), and its
+            # late "ERR unknown command" is read as the next request's answer, which leaves that request's tokens to the one after it.
+            return False
         with self.slot_cv:
             # Parking this read won't free a slot. A coalesced follower can be assigned one while waiting.
             free = not all(self.slot_busy)
