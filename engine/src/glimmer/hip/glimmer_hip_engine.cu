@@ -14,6 +14,7 @@
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
 #include "glimmer_hip_quant.cuh"
+#include "glimmer_hip_split_reduce.cuh"
 #include "glimmer_hip_wmma.cuh"
 #include "nc_elastic_hip.hpp"
 
@@ -1079,6 +1080,7 @@ struct GlimmerEngine::Impl {
         }
         if (const char* e = std::getenv("GLIMMER_KV_PREFETCH"); e && *e) hip_fa::g_kv_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_PREFILL_ATTN"); e && *e) hip_fa::g_prefill_rdna4 = (*e != '0');
+        if (const char* e = std::getenv("GLIMMER_KV_REDUCE_WAVE"); e && *e) hip_da::g_reduce_wave = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_GEMM_PREFETCH"); e && *e) hip_wmma::detail::g_gemm_prefetch = (*e != '0');
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
             e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
@@ -2578,6 +2580,16 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // Stage 2 of a split-KV attention: w.kv_part_* -> w.attn_out.
+    void reduce_splits(DeviceWorkspace& w, int T, int n_head, int head_dim, int n_splits) {
+        if (w.is_rdna4 && hip_da::launch_split_reduce_wave(
+                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out, T, n_head, head_dim, n_splits, n_splits, w.stream)) {
+            return;
+        }
+        kernels::launch_gqa_split_reduce(
+            w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out, T, n_head, head_dim, n_splits, n_splits, w.stream);
+    }
+
     void run_solo_attention(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                             int T, bool use_rope, int sw_win, int kv_cap,
                             KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale) {
@@ -2663,9 +2675,7 @@ struct GlimmerEngine::Impl {
                       w.q, reinterpret_cast<const __half*>(w.cache_k[l]), reinterpret_cast<const __half*>(w.cache_v[l]),
                       w.kv_part_o, w.kv_part_m, w.kv_part_l, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
                       sw_win, kv_cap, true, attn_scale, w.stream);
-            kernels::launch_gqa_split_reduce(
-                w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                T, cfg.n_head, cfg.head_dim, n_sp, n_sp, w.stream);
+            reduce_splits(w, T, cfg.n_head, cfg.head_dim, n_sp);
             return;
         }
 
@@ -3607,9 +3617,7 @@ struct GlimmerEngine::Impl {
                             w.kv_part_o, w.kv_part_m, w.kv_part_l,
                             w.df_d_kv_len, M, dc.n_head, dc.n_kv, dc.head_dim, dsw, dcap, attn_scale, kDfSplits);
                     }
-                    kernels::launch_gqa_split_reduce(
-                        w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
-                        M, dc.n_head, dc.head_dim, kDfSplits, kDfSplits, w.stream);
+                    reduce_splits(w, M, dc.n_head, dc.head_dim, kDfSplits);
                 }
             } else {
                 kernels::k_gqa_attention_fp16_w<<<dim3(static_cast<unsigned>(dc.n_head), static_cast<unsigned>(M)), 256, 0, w.stream>>>(
