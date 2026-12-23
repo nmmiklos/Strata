@@ -82,6 +82,33 @@ class Order(unittest.TestCase):
                 self.assertRaises(KeyboardInterrupt, lock.acquire)
             self.assertEqual((lock._line, lock.locked()), ([], not Interrupted.handed))
 
+    def test_interrupt_after_the_first_call_in_handoff(self):
+        """A pending signal can run as soon as pop() or gate.release() returns."""
+        import sys
+
+        lock = self.lock
+        first, second = _Place(lock.ticket()), _Place(lock.ticket())
+        lock._line.extend((first, second))
+
+        def interrupt(frame, event, func):
+            if frame.f_code is TurnLock.release.__code__ and event == "c_return":
+                raise KeyboardInterrupt
+
+        saved = sys.getprofile()
+        try:
+            sys.setprofile(interrupt)
+            self.assertRaises(KeyboardInterrupt, lock.release)
+        finally:
+            sys.setprofile(saved)
+        self.assertTrue(first.mine)
+        self.assertTrue(first.gate.acquire(blocking=False))
+        self.assertEqual(lock._line, [second])
+        self.assertFalse(second.mine)
+        lock.release()
+        self.assertTrue(second.gate.acquire(blocking=False))
+        lock.release()
+        self.assertFalse(lock.locked())
+
     def test_a_turn_given_back_by_an_interrupted_waiter_goes_to_the_next_one_once(self):
         """Ctrl+C just after the turn was handed over, with one more waiter behind: that waiter gets the turn and keeps it."""
         lock, behind = self.lock, []
