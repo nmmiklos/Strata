@@ -134,6 +134,33 @@ void test_tokens_follow_the_probabilities(Fixture& f) {
     check(follows(seen, std::vector<double>(q.begin(), q.begin() + kCands), kDraws), "drafted tokens do not follow their probabilities");
 }
 
+// Two equal candidates share the 2^24 random numbers. The first and the last number of each half are rare, so look for them in a generator's stream.
+void test_every_random_number_belongs_to_one_candidate() {
+    Fixture f;
+    f.count[0] = 2;
+    f.cand[0] = {0.0f, 1};
+    f.cand[1] = {0.0f, 2};
+    std::fill(f.gate.begin(), f.gate.end(), 0.0f);
+    std::vector<int32_t> ids;
+    std::vector<float> q;
+    constexpr uint32_t kHalf = 1u << 23;
+    constexpr uint64_t kSeed = 54;                  // all four are among its first 4.4 million numbers
+    std::mt19937_64 stream(kSeed);
+    int found = 0;
+    for (unsigned long long i = 0; found != 15 && i < 5000000; ++i) {
+        const uint32_t u = static_cast<uint32_t>(stream() >> 40);
+        const int which = u == 0 ? 1 : u == kHalf - 1 ? 2 : u == kHalf ? 4 : u == 2 * kHalf - 1 ? 8 : 0;
+        if (which == 0) continue;
+        found |= which;
+        f.rng.seed(kSeed);
+        f.rng.discard(i);                           // the draft of the first step takes this number
+        f.draft(0, 1.0f, ids, q);
+        check(q[0] == 0.5f && q[1] == 0.5f, "two equal candidates do not get half of the numbers each");
+        check(ids[1] == (u < kHalf ? 1 : 2), "a random number at a limit goes to the wrong candidate");
+    }
+    check(found == 15, "the four limits were not found");
+}
+
 void test_verified_tokens_follow_the_model(Fixture& f) {
     constexpr long kDraws = 60000;
     f.new_round();
@@ -184,6 +211,7 @@ int main() {
     test_the_temperature_divides_the_scores();
     test_tokens_follow_the_probabilities(f);
     test_verified_tokens_follow_the_model(f);
+    test_every_random_number_belongs_to_one_candidate();
     std::printf(failures ? "%d checks failed\n" : "all selector tests passed\n", failures);
     return failures ? 1 : 0;
 }
