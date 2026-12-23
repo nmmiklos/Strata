@@ -430,7 +430,13 @@ struct HostPages {
         return ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
         void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        return p == MAP_FAILED ? nullptr : p;
+        if (p == MAP_FAILED) return nullptr;
+#ifdef MADV_NOHUGEPAGE
+        // Ordinary pages only. When no large page is free, Linux starts to move memory to make one, and while memory that is registered with the
+        // card moves, the driver stops the card. A kernel without large pages refuses this call, and then there is nothing to forbid.
+        (void)::madvise(p, bytes, MADV_NOHUGEPAGE);
+#endif
+        return p;
 #endif
     }
     static void unmap(void* p, [[maybe_unused]] size_t bytes) noexcept {

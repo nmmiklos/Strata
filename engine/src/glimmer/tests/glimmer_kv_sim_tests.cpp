@@ -6,6 +6,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <string>
 
 using namespace kvsim;
 
@@ -287,6 +289,22 @@ struct FewBlocks {
     }
 };
 
+#ifdef __linux__
+// Does Linux keep large pages away from the memory at p ("nh" in the flags of its mapping)?
+static bool ordinary_pages(const void* p) {
+    if (!std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled")) return true;  // it has none
+    std::ifstream maps("/proc/self/smaps");
+    const auto at = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p));
+    bool here = false;
+    for (std::string line; std::getline(maps, line);) {
+        unsigned long long from = 0, to = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx ", &from, &to) == 2) here = from <= at && at < to;
+        else if (here && line.rfind("VmFlags:", 0) == 0) return line.find(" nh") != std::string::npos;
+    }
+    return false;
+}
+#endif
+
 // The pool with random sizes: a block has one owner, a dropped copy leaves its blocks to the next one, and when the system has no memory left in the
 // middle of a copy, nothing is lost and spare blocks go back.
 static bool block_pool() {
@@ -335,6 +353,9 @@ static bool block_pool() {
     for (size_t i = 0; i < 3; ++i) std::memset(c[i].get(), static_cast<int>(i + 1), pool.block);
     for (size_t i = 0; i < 3; ++i) {
         if (c[i][0] != i + 1 || c[i][pool.block - 1] != i + 1) return false;
+#ifdef __linux__
+        if (!ordinary_pages(c[i].get()) || !ordinary_pages(c[i].get() + pool.block - 1)) return false;
+#endif
     }
     pool.give(c);
     pool.release();
